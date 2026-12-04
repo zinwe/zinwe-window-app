@@ -149,6 +149,34 @@
                               StrokeStartLineCap="Round" StrokeEndLineCap="Round" Margin="7,1,0,0" VerticalAlignment="Center" />
                     </StackPanel>
                 </Button>
+                <!-- v1.6 HOME-01: Support on Home (where the work pill isn't): the Help and support sheet. -->
+                <Button x:Name="SupportButton" Grid.Column="2" Click="OnSupport" Cursor="Hand" Visibility="Collapsed" Margin="8,0,0,0"
+                        FocusVisualStyle="{StaticResource Z.FocusRing}" MinHeight="44" AutomationProperties.Name="Support"
+                        ToolTip="Help and support" Background="{DynamicResource Z.Surface}" BorderBrush="{DynamicResource Z.Line2}">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Grid Background="Transparent">
+                                <Border x:Name="b" Height="34" CornerRadius="8" Padding="10,0,10,0" VerticalAlignment="Center"
+                                        Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="1">
+                                    <ContentPresenter VerticalAlignment="Center" />
+                                </Border>
+                            </Grid>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="b" Property="Background" Value="{DynamicResource Z.Fill}" />
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                    <StackPanel Orientation="Horizontal">
+                        <Path Data="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01" Stroke="{DynamicResource Z.Ink2}"
+                              StrokeThickness="2.1" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="16" Height="16"
+                              Stretch="Uniform" VerticalAlignment="Center" />
+                        <TextBlock Text="Support" FontSize="12" FontWeight="SemiBold" Margin="6,0,0,0" VerticalAlignment="Center"
+                                   Foreground="{DynamicResource Z.Ink}" />
+                    </StackPanel>
+                </Button>
                 <Button x:Name="FeedbackButton" Grid.Column="3" Style="{StaticResource Z.IconBtn}" Width="34" Height="34" MinWidth="34" MinHeight="34"
                         Margin="6,0,0,0" AutomationProperties.Name="Send feedback" ToolTip="Send feedback" Click="OnFeedback" Visibility="Collapsed">
                     <Path Data="M4 4h16v12H8l-4 4zM9 9.5h.01M15 9.5h.01M9 12.5c.8.9 1.8 1.4 3 1.4s2.2-.5 3-1.4" Stroke="{DynamicResource Z.Ink2}"

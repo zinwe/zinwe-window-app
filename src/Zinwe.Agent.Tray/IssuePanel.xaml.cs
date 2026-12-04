@@ -31,6 +31,10 @@ public partial class IssuePanel : UserControl
     /// </summary>
     public void Reset()
     {
+        // v1.6 HOME-01: the same form asks a question or a feature too (Help and support), in its own words.
+        var mode = Model?.IssueSheet;
+        Description.Tag = mode?.Placeholder ?? "What happened? What did you expect?";
+        System.Windows.Automation.AutomationProperties.SetName(Description, mode?.Aria ?? "What went wrong");
         Description.Text = "";
         Error.Visibility = Visibility.Collapsed;
         ShotError.Visibility = Visibility.Collapsed;

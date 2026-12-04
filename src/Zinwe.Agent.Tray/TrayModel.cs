@@ -26,7 +26,7 @@ public enum TaskPop { None, Calendar, Status }
 public enum Push { None, Time, Privacy, Settings, Notifications, Help, SharedFiles }
 
 /// <summary>Bottom sheets.</summary>
-public enum Sheet { None, Break, Out, Ask, Cant, Note, NewTask, Photo, Feedback, Issue, Leave }
+public enum Sheet { None, Break, Out, Ask, Cant, Note, NewTask, Photo, Feedback, Issue, Leave, Support }
 
 /// <summary>
 /// The dark bar at the bottom ("Done · Undo", "Deleted: …  Undo"). It goes after <see cref="Ttl"/> (9 s when null).
@@ -2114,13 +2114,61 @@ public sealed partial class TrayModel : IDisposable
     /// <summary>True when the running service posts issue reports (an older one would never send them).</summary>
     public bool IssuesOn => Status?.Issues == true;
 
+    // v1.6 HOME-01: which issue sheet is open (Report a problem, Ask a question, Request a feature).
+    private string _issueMode = SupportMenu.Problem;
+
+    /// <summary>The issue sheet's words and kind as it is open now.</summary>
+    public IssueMode IssueSheet => SupportMenu.Mode(_issueMode, OwnerFirst);
+
     /// <summary>The form, with the window captured first, before the sheet covers it.</summary>
     public void OpenIssue()
     {
+        _issueMode = SupportMenu.Problem;
         _issueScreen = IssueReport.Screen(Tab, Push);
         IssueShot = CaptureWindow?.Invoke();
         OpenSheet(Sheet.Issue);
     }
+
+    // ---- Help and support on Home (v1.6 HOME-01) ---------------------------------------------------
+
+    /// <summary>The five rows of the Help and support sheet.</summary>
+    public IReadOnlyList<SupportRow> SupportRows => SupportMenu.Rows(OwnerFirst);
+
+    /// <summary>Support (Home's header): the window is captured first, so a problem report carries Home as it was.</summary>
+    public void OpenSupport()
+    {
+        _issueScreen = IssueReport.Screen(Tab, Push);
+        IssueShot = CaptureWindow?.Invoke();
+        OpenSheet(Sheet.Support);
+    }
+
+    /// <summary>One row of Help and support: the issue sheet in its mode, the help centre, or the owner's chat.</summary>
+    public void SupportGo(string key)
+    {
+        switch (key)
+        {
+            case SupportMenu.Problem or SupportMenu.Ask or SupportMenu.Idea:
+                _issueMode = key;
+                OpenSheet(Sheet.Issue); // the screenshot taken when Support opened
+                break;
+            case SupportMenu.Help:
+                CloseSheet();
+                OpenHelpCentre(SupportMenu.HelpUrl);
+                break;
+            case SupportMenu.Billing:
+                // Billing is the owner's: their chat, with the question started. Nothing goes to Zinwe.
+                Draft = SupportMenu.BillingDraft(Avatars.First(Status?.OwnerName));
+                Go(Tab.Chat);
+                if (TeamChatOn)
+                {
+                    OpenConv("admin");
+                }
+                break;
+        }
+    }
+
+    /// <summary>Opens a page in the member's browser (a test swaps it so no browser opens).</summary>
+    internal Action<string> OpenHelpCentre { get; set; } = OpenLink;
 
     /// <summary>
     /// Queues the report in the outbox, with the screenshot the form kept (the window as it was, or one the member
@@ -2129,9 +2177,10 @@ public sealed partial class TrayModel : IDisposable
     /// </summary>
     public string? SendIssue(string description, byte[]? screenshot)
     {
+        var mode = IssueSheet;
         if (string.IsNullOrWhiteSpace(description))
         {
-            return "Tell us what went wrong.";
+            return mode.Empty;
         }
         if (!IssuesOn)
         {
@@ -2140,7 +2189,7 @@ public sealed partial class TrayModel : IDisposable
         }
         try
         {
-            if (_outbox.AppendIssue(IssueReport.Build(description, _issueScreen, screenshot)) is null)
+            if (_outbox.AppendIssue(IssueReport.Build(description, _issueScreen, screenshot, kind: mode.Kind)) is null)
             {
                 return "Your report couldn’t be saved on this PC. Try again.";
             }

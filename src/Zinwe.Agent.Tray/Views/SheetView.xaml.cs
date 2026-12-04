@@ -20,6 +20,10 @@ public partial class SheetView : UserControl
     private readonly IssuePanel Issue = new();
     private readonly LeavePanel Leave = new() { Margin = new Thickness(0, 10, 0, 0) };
 
+    // v1.6 HOME-01: Help and support (five rows, code-built in the Me tab's row style, 46 px so all five fit on Home).
+    private readonly StackPanel Support = new() { Margin = new Thickness(0, 2, 0, 0) };
+    private string _supportShown = "";
+
     public SheetView()
     {
         InitializeComponent();
@@ -31,6 +35,7 @@ public partial class SheetView : UserControl
         if (IssueSlot.Parent is Panel slots)
         {
             slots.Children.Add(Leave);
+            slots.Children.Add(Support);
         }
     }
 
@@ -60,6 +65,7 @@ public partial class SheetView : UserControl
         Feedback.Visibility = Show(sheet == Sheet.Feedback);
         Issue.Visibility = Show(sheet == Sheet.Issue);
         Leave.Visibility = Show(sheet == Sheet.Leave);
+        Support.Visibility = Show(sheet == Sheet.Support);
         var owner = m.OwnerFirst;
         var task = m.Selected;
 
@@ -73,7 +79,8 @@ public partial class SheetView : UserControl
             Sheet.NewTask => (m.Form.EditId is null ? "Add a to-do" : "Edit your to-do",
                 TaskBoard.FormHint(m.TaskList.FirstOrDefault(t => t.Id == m.Form.EditId), m.TodoSharingOn)),
             Sheet.Photo => ("Your picture", "Optional. It shows on your team card, here and in your header."),
-            Sheet.Issue => ("Report an issue", "Something not working? Tell the Zinwe team. Your company doesn’t see this."),
+            Sheet.Issue => (m.IssueSheet.Title, m.IssueSheet.Hint),
+            Sheet.Support => (SupportMenu.Title, SupportMenu.Hint),
             Sheet.Leave => ("Ask for a day off", $"Pick the day. {m.OwnerFirstStart} gets your ask and answers here, on Home."),
             _ => ("Send feedback", ""),
         };
@@ -133,6 +140,9 @@ public partial class SheetView : UserControl
                     Issue.Reset();
                 }
                 break;
+            case Sheet.Support:
+                RenderSupport(m);
+                break;
             case Sheet.Leave:
                 Leave.Model = m;
                 if (opened)
@@ -152,6 +162,30 @@ public partial class SheetView : UserControl
     }
 
     private static Visibility Show(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
+
+    /// <summary>The Help and support rows (rebuilt only when the owner's name changes their words).</summary>
+    private void RenderSupport(TrayModel m)
+    {
+        var rows = m.SupportRows;
+        var sig = string.Join("|", rows.Select(r => r.Label + r.Sub));
+        if (sig == _supportShown && Support.Children.Count > 0)
+        {
+            return;
+        }
+        _supportShown = sig;
+        Support.Children.Clear();
+        foreach (var r in rows)
+        {
+            var key = r.Key;
+            var tile = Ui.Tile(r.Icon, 32, "Z.Fill", "Z.Ink2");
+            var row = Ui.ListRow(tile, r.Label, r.Sub, () => m.SupportGo(key), r.Arrow,
+                r.Arrow == "↗" ? $"{r.Label}. {r.Sub}. Opens in your browser" : null);
+            row.MinHeight = 46;
+            row.Padding = new Thickness(4, 6, 4, 6);
+            Support.Children.Add(row);
+        }
+        Ui.EndList(Support);
+    }
 
     private static void Chips(Panel panel, IEnumerable<string> labels, string current, Action<string> pick)
     {
