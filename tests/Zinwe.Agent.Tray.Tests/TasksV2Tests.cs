@@ -182,7 +182,7 @@ public sealed class TasksV2Tests
     public void Empty_views_say_so_plainly()
     {
         Assert.Equal(("Nothing due today", "Press + to add one, or look at Upcoming."), TaskBoard.EmptyText(TaskView.Today));
-        Assert.Equal("Nothing done yet", TaskBoard.EmptyText(TaskView.Done).Title);
+        Assert.Equal(("Nothing done yet", "Tasks you finish show up here."), TaskBoard.EmptyText(TaskView.Done)); // WinTasks board
     }
 
     [Fact]

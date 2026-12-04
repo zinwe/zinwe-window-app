@@ -511,7 +511,7 @@ public static class TaskBoard
         TaskView.Today => ("Nothing due today", "Press + to add one, or look at Upcoming."),
         TaskView.Upcoming => ("Nothing coming up", "Tasks for tomorrow and later show here."),
         TaskView.All => ("No open tasks", "Everything is done."),
-        _ => ("Nothing done yet", "Ticked tasks show here."),
+        _ => ("Nothing done yet", "Tasks you finish show up here."), // the WinTasks board (as TasksView)
     };
 
     /// <summary>All's label: "All", or the picked day ("5 Nov").</summary>

@@ -13,11 +13,12 @@ public static class TaskOrder
     public static DateTimeOffset CreatedOf(TaskItem i) => i.Task.CreatedAt ?? i.Local?.SentAt ?? DateTimeOffset.MinValue;
 
     /// <summary>
-    /// When the task was done: an owner's task when its last status came (the OK, or the cancel), else when this member
-    /// finished their part; an own to-do when it was ticked.
+    /// When the task was done for this member (contract tasks.md §6.1 rule 3, the same as <c>order=newest</c>): an
+    /// owner's task when this member finished their part (<c>people[].done_at</c>), else when its last status came (the
+    /// OK, or the cancel); an own to-do when it was ticked.
     /// </summary>
     public static DateTimeOffset DoneOf(TaskItem i) =>
-        (i.Own ? i.Local?.DoneAt ?? i.Task.StatusChangedAt : i.Task.StatusChangedAt ?? MyPart(i)?.DoneAt ?? i.Local?.DoneAt)
+        (i.Own ? i.Local?.DoneAt ?? i.Task.StatusChangedAt : MyPart(i)?.DoneAt ?? i.Task.StatusChangedAt ?? i.Local?.DoneAt)
         ?? DateTimeOffset.MinValue;
 
     /// <summary>

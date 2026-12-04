@@ -71,14 +71,27 @@ public sealed class TaskOrderTests
     [Fact]
     public void The_Done_chip_puts_the_latest_done_first()
     {
-        // Finished first, approved last: the OK is what "done" means on an owner's task.
-        var approvedLast = Owner(80, T0.AddDays(-5), status: "approved", changed: T0.AddHours(2),
-            people: [new(Me, "Priya Nair", "done", DoneAt: T0.AddDays(-4))]);
-        var approvedFirst = Owner(81, T0.AddDays(-1), status: "approved", changed: T0.AddHours(1),
-            people: [new(Me, "Priya Nair", "done", DoneAt: T0.AddMinutes(30))]);
+        // Contract tasks.md §6.1 rule 3: for a member, "done" is when they finished their part (people[].done_at), not
+        // when the owner gave the OK. Done 9:00 and OK'd 15:00 goes below done 14:00 and OK'd 14:05.
+        var doneEarlyOkLate = Owner(80, T0.AddDays(-5), status: "approved", changed: T0.AddHours(5),
+            people: [new(Me, "Priya Nair", "done", DoneAt: T0.AddHours(-1))]);
+        var doneLateOkSoon = Owner(81, T0.AddDays(-1), status: "approved", changed: T0.AddHours(4).AddMinutes(5),
+            people: [new(Me, "Priya Nair", "done", DoneAt: T0.AddHours(4))]);
         var tickedBetween = Own(5, T0.AddDays(-2), done: T0.AddMinutes(90));
-        Assert.Equal(["Task 80", "To-do 5", "Task 81"], Titles(TaskOrder.Done([approvedFirst, tickedBetween, approvedLast])));
+        Assert.Equal(["Task 81", "To-do 5", "Task 80"], Titles(TaskOrder.Done([doneEarlyOkLate, tickedBetween, doneLateOkSoon])));
+        Assert.Equal(T0.AddHours(-1), TaskOrder.DoneOf(doneEarlyOkLate));
         Assert.Equal(T0.AddMinutes(90), TaskOrder.DoneOf(tickedBetween));
+    }
+
+    [Fact]
+    public void A_task_the_member_never_finished_sorts_by_its_status_time()
+    {
+        // Cancelled by the owner before the member's done: no done_at, so the cancel time.
+        var cancelled = Owner(85, T0, status: "cancelled", changed: T0.AddHours(3),
+            people: [new(Me, "Priya Nair", "progress")]);
+        var done = Owner(86, T0, status: "approved", changed: T0.AddHours(4), people: [new(Me, "Priya Nair", "done", DoneAt: T0.AddHours(2))]);
+        Assert.Equal(T0.AddHours(3), TaskOrder.DoneOf(cancelled));
+        Assert.Equal(["Task 85", "Task 86"], Titles(TaskOrder.Done([done, cancelled])));
     }
 
     [Fact]
