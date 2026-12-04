@@ -1,5 +1,8 @@
 using System.IO;
 using System.Windows;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Zinwe.Agent.Core.Backend;
 using Zinwe.Agent.Core.Chat;
 using Zinwe.Agent.Core.Ipc;
@@ -96,7 +99,7 @@ public sealed class TaskUndoTests : IDisposable
     public void On_the_server_its_seconds_left_count_down_from_when_the_list_was_fetched()
     {
         var w = Windows();
-        var t = Task(41, undo: new(77, "finished", Wall0.AddMinutes(4), 200));
+        var t = Task(41, undo: new(77, "done", Wall0.AddMinutes(4), 200));
         w.Snapshot(_wall.AddSeconds(-10)); // fetched 10 s ago
         Assert.Equal(190, w.LeftOwner(t, doneOnServer: true));
 
@@ -118,6 +121,18 @@ public sealed class TaskUndoTests : IDisposable
         Assert.Equal(0, w.LeftOwner(Task(41, "approved"), doneOnServer: false)); // the owner gave the OK
         Assert.Equal(0, w.LeftOwner(Task(41), doneOnServer: true)); // the server has no my_undo
         Assert.Equal(0, w.LeftOwner(Task(41, undo: new(77, "started", null, 200)), doneOnServer: true)); // not a done
+    }
+
+    [Fact]
+    public void A_part_finished_then_settled_by_a_teammate_shows_no_undo_the_server_would_refuse()
+    {
+        // The member finished their part ("finished", the task stayed in progress), then a teammate's done moved it to
+        // review. The server keeps "status" in the finished row's snapshot, so that undo is always 409 undo_conflict.
+        var w = Windows();
+        w.Snapshot(_wall);
+        Assert.Equal(0, w.LeftOwner(Task(41, undo: new(77, "finished", null, 200)), doneOnServer: true));
+        // The member's own done (the move to review) still may be undone.
+        Assert.Equal(200, w.LeftOwner(Task(41, undo: new(78, "done", null, 200)), doneOnServer: true));
     }
 
     [Fact]
@@ -277,7 +292,7 @@ public sealed class TaskUndoTests : IDisposable
             model.RunTaskAct(model.Item(Key)!, "finish");
             var sent = Assert.Single(Outbox().PendingTaskActions());
             Assert.True(Outbox().TryRemove(sent.Id)); // the service posted it
-            Seed(model, Task(41, undo: new(77, "finished", null, 290)));
+            Seed(model, Task(41, undo: new(77, "done", null, 290)));
 
             model.UndoDone(Key);
 
@@ -288,11 +303,62 @@ public sealed class TaskUndoTests : IDisposable
     }
 
     [Fact]
+    public void A_done_taken_back_that_the_service_had_already_posted_is_undone_on_its_own()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Task(41, "progress"));
+            model.RunTaskAct(model.Item(Key)!, "finish");
+            // The service reads the pending done; the member presses Undo; the file is taken back, nothing seems sent.
+            model.UndoDone(Key);
+            Assert.Empty(Outbox().PendingTaskActions());
+
+            // ...but the service had read it already and posted it: the next list has the done, undoable.
+            Seed(model, Task(41, undo: new(77, "done", null, 280)));
+
+            var undo = Assert.Single(Outbox().PendingTaskActions());
+            Assert.Equal((TaskActions.Undo, 41L, 77L), (undo.Action, undo.TaskId!.Value, undo.UndoOf!.Value));
+            Assert.Equal("progress", model.Item(Key)!.Task.Status); // never flips back to "waiting for the OK"
+
+            // Once: the next list (the undo still on its way) queues nothing more.
+            Seed(model, Task(41, undo: new(77, "done", null, 270)));
+            Assert.Single(Outbox().PendingTaskActions());
+        });
+    }
+
+    [Fact]
+    public void A_take_back_never_undoes_a_later_done_or_one_past_the_window()
+    {
+        OnSta(model =>
+        {
+            // The member finishes again after the take-back: that done is a real one.
+            Seed(model, Task(41, "progress"));
+            model.RunTaskAct(model.Item(Key)!, "finish");
+            model.UndoDone(Key);
+            model.RunTaskAct(model.Item(Key)!, "finish");
+            var done = Assert.Single(Outbox().PendingTaskActions());
+            Assert.True(Outbox().TryRemove(done.Id)); // the service posted it
+            Seed(model, Task(41, undo: new(78, "done", null, 290)));
+            Assert.Empty(Outbox().PendingTaskActions());
+            Assert.Equal("review", model.Item(Key)!.Task.Status);
+
+            // A take-back whose done shows up only after the 5 minutes: nothing to undo any more.
+            Seed(model, Task(42, "progress"));
+            model.RunTaskAct(model.Item(-42)!, "finish");
+            model.UndoDone(-42);
+            Seed(model, Task(42, "progress")); // not there yet
+            _mono += TimeSpan.FromSeconds(301);
+            Seed(model, Task(42, undo: new(79, "done", null, 5)));
+            Assert.Empty(Outbox().PendingTaskActions());
+        });
+    }
+
+    [Fact]
     public void A_refused_undo_says_what_the_server_said_once_and_leaves_the_outbox()
     {
         OnSta(model =>
         {
-            Seed(model, Task(41, undo: new(77, "finished", null, 100)));
+            Seed(model, Task(41, undo: new(77, "done", null, 100)));
             model.UndoDone(Key);
             var undo = Assert.Single(Outbox().PendingTaskActions());
             Outbox().MarkTaskActionRefused(undo.Id, "Ananya already gave the OK.");
@@ -336,6 +402,101 @@ public sealed class TaskUndoTests : IDisposable
             Assert.False(model.Snack.Dot);
             Assert.Equal(0, model.UndoLeft(Key));
         });
+    }
+
+    [Fact]
+    public void Done_on_a_card_gives_undo_only_when_it_moves_the_task_to_waiting_for_the_ok()
+    {
+        OnSta(model =>
+        {
+            // One person: Mark done (QuickRun / the tick / the snack) moves it to review: "Done · Undo".
+            Seed(model, Task(41, "progress"));
+            model.DoneTask(OwnerTasks.ToMemberTask(model.Item(Key)!.Task, "Ananya", _wall));
+            Assert.Equal("Done", model.Snack!.Text);
+            Assert.Equal(300, model.UndoLeft(Key));
+
+            // A team task where a teammate still works: only this member's part is done, the task stays in progress.
+            // No "Done · Undo" (its Undo would only say "locked"): the old words.
+            var team = Task(43, "progress") with
+            {
+                People = [new(Me, "Priya Nair", "progress"), new(8, "Emily Carter", "progress")],
+            };
+            Seed(model, team);
+            model.DoneTask(OwnerTasks.ToMemberTask(model.Item(-43)!.Task, "Ananya", _wall));
+            Assert.NotEqual("Done", model.Snack!.Text);
+            Assert.False(model.Snack.Dot);
+            Assert.Equal(0, model.UndoLeft(-43));
+            Assert.Equal(TaskActions.Done, Outbox().PendingTaskActions().Last(a => a.TaskId == 43).Action);
+        });
+    }
+
+    /// <summary>
+    /// The v1.6 screens drawn whole at the window size, for the review against the boards (win-home, win-support,
+    /// win-tasks-done): Home with Support, Help and support, and the Done tab with "Undo m:ss". ZINWE_V16_SHOTS=&lt;folder&gt;
+    /// saves them as PNGs (light). Only this test's temp files and outbox are used.
+    /// </summary>
+    [Fact]
+    public void The_v16_screens_render_at_the_window_size()
+    {
+        OnSta(model =>
+        {
+            var shots = Environment.GetEnvironmentVariable("ZINWE_V16_SHOTS");
+            Seed(model, Task(41, "progress"), Task(42, "approved") with { StatusChangedAt = _wall.AddHours(-1) });
+            var window = new WidgetWindow(model);
+            try
+            {
+                model.Go(Tab.Home);
+                Shot(model, window, shots, "v16_home");
+                model.OpenSupport();
+                Shot(model, window, shots, "v16_support");
+                model.CloseSheet();
+                model.Go(Tab.Tasks);
+                model.RunTaskAct(model.Item(Key)!, "finish");
+                model.CloseSnack();
+                model.SetChip(TaskChip.Done);
+                _mono += TimeSpan.FromSeconds(48);
+                Shot(model, window, shots, "v16_tasks_done_undo");
+                Assert.Equal("Undo 4:12", UndoWindows.Label(model.UndoLeft(Key)));
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    /// <summary>The whole window as on screen, any open sheet included (the model's capture leaves sheets out on purpose).</summary>
+    private static void Shot(TrayModel model, WidgetWindow window, string? dir, string name)
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ContextIdle);
+        }
+        var png = model.CaptureWindow!(); // the window at its size, sheet left out
+        Assert.NotNull(png);
+        if (string.IsNullOrEmpty(dir))
+        {
+            return;
+        }
+        // As the capture draws it (RenderTargetBitmap of Root), but with the sheet showing; then the window's background.
+        var root = (FrameworkElement)window.FindName("Root");
+        root.UpdateLayout();
+        var (w, h) = ((int)Math.Ceiling(root.ActualWidth), (int)Math.Ceiling(root.ActualHeight));
+        var drawn = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        drawn.Render(root);
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawRectangle((Brush)Application.Current.FindResource("Z.Bg"), null, new Rect(0, 0, w, h));
+            dc.DrawImage(drawn, new Rect(0, 0, w, h));
+        }
+        var bmp = new RenderTargetBitmap(w, h, 96, 96, PixelFormats.Pbgra32);
+        bmp.Render(visual);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(bmp));
+        Directory.CreateDirectory(dir);
+        using var f = File.Create(Path.Combine(dir, name + ".png"));
+        enc.Save(f);
     }
 
     [Fact]

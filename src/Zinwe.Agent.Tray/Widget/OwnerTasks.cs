@@ -233,7 +233,7 @@ public static class OwnerTasks
                 status = status is "approved" or "cancelled" ? status : "help";
                 helpNote = note ?? helpNote;
                 break;
-            case TaskActions.Done:
+            case TaskActions.Done when t.People is not { Count: > 1 }:
                 status = status is "approved" or "cancelled" ? status : "review";
                 break;
             case TaskActions.Note when a.StepId is { } stepId:
@@ -273,6 +273,9 @@ public static class OwnerTasks
                 }
                 t = t with { MyUndo = null };
                 break;
+            // A "done" on a team task is the server's "finish" (work_tasks: action in ("finish", "done")): this member's
+            // part; the task waits for the OK only when everyone is done.
+            case TaskActions.Done when t.People is { Count: > 1 }:
             case TaskActions.Finish:
                 var people = Mark(t.People, "done");
                 t = t with { People = people };
@@ -356,12 +359,11 @@ public static class OwnerTasks
         {
             TaskActions.Seen => t.Status != "sent",
             TaskActions.Accept => t.Status is not ("sent" or "seen"),
-            TaskActions.Done => t.Status is "review" or "approved" or "cancelled",
             TaskActions.Start => t.Status is not ("sent" or "seen" or "accepted") && !Zinwe.Agent.Core.Tasks.TeamTaskEngine.Reopened(t,
                 new Zinwe.Agent.Core.Tasks.TaskContext(MeId, "", "", a.CreatedAtUtc)),
             TaskActions.Help => t.Status is "help" or "approved" or "cancelled",
             TaskActions.Cantdo => t.Status is "cantdo" or "approved" or "cancelled",
-            TaskActions.Finish => t.Status is "review" or "approved" or "cancelled"
+            TaskActions.Done or TaskActions.Finish => t.Status is "review" or "approved" or "cancelled"
                 || (MeId is { } me && t.People?.FirstOrDefault(p => p.MemberId == me) is { } mine && (mine.State == "done" || mine.DoneAt is not null)),
             TaskActions.Tick or TaskActions.Untick when a.StepId is { } sid => (t.Steps ?? []).FirstOrDefault(s => s.Id == sid) is not { } st
                 || st.Done == (a.Action == TaskActions.Tick),

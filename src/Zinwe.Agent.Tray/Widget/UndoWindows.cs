@@ -75,7 +75,10 @@ public sealed class UndoWindows(Func<TimeSpan> monotonic, Func<DateTimeOffset> w
         {
             return Whole(local ?? 0);
         }
-        if (t.MyUndo is not { SecondsLeft: > 0 } undo || undo.Action is not ("done" or "finished"))
+        // Only the member's own "done" (the move to review) can come back here. A "finished" row on a review task means
+        // the member finished only their part and a teammate's done then settled it: the server keeps "status" in that
+        // row's snapshot, so its undo is always refused (409 undo_conflict). No button that can never work.
+        if (t.MyUndo is not { SecondsLeft: > 0, Action: "done" } undo)
         {
             return 0; // the server says there is nothing to undo
         }

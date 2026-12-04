@@ -29,6 +29,11 @@ public sealed partial class TrayModel
     // The tasks showing an Undo at the last tick: when that set changes (one locks), the views redraw.
     private string _undoShown = "";
 
+    // Dones taken back from the outbox with nothing sent (by task id): when, and the task before the done. The service
+    // may have read that done just before it was taken back and posted it anyway; if the server then shows it, the
+    // undo goes up on its own (CatchLateDones), so the task never flips back to "waiting for the OK".
+    private readonly Dictionary<long, (TimeSpan At, DeviceTask? Before)> _takenBack = [];
+
     /// <summary>The clocks a test drives (monotonic, wall).</summary>
     internal void UseUndoClockForTests(Func<TimeSpan> monotonic, Func<DateTimeOffset> wall)
     {
@@ -95,8 +100,9 @@ public sealed partial class TrayModel
         _undo.Forget(id);
         if (mark?.OutboxId is { } oid && TryTakeBack(oid))
         {
-            // Not sent yet: it never leaves this PC.
+            // Not sent yet: it never leaves this PC (unless the service had just read it: CatchLateDones).
             _actions.RemoveAll(a => a.Id == oid);
+            _takenBack[id] = (_undo.Monotonic(), mark.Before);
             PendingInOutbox = [.. SafePendingActions().Where(a => a.TaskId is not null).Select(a => a.TaskId!.Value)];
         }
         else
@@ -180,9 +186,51 @@ public sealed partial class TrayModel
     private void UndoSnapshot(TasksReply reply)
     {
         _undo.Snapshot(reply.SyncedAt);
+        CatchLateDones();
         foreach (var gone in _undoBefore.Keys.Where(k => _actions.All(a => a.Id != k)).ToList())
         {
             _undoBefore.Remove(gone); // the undo is on the server now
+        }
+    }
+
+    /// <summary>
+    /// A done taken back from the outbox that reached the server all the same (the service had read it a moment before):
+    /// the list shows the task waiting for the OK with this member's own done still undoable. Queue its undo now, as the
+    /// member asked, with the task shown as before the done. Kept for the 5-minute window, then dropped.
+    /// </summary>
+    internal void CatchLateDones()
+    {
+        if (_takenBack.Count == 0)
+        {
+            return;
+        }
+        foreach (var (id, back) in _takenBack.ToList())
+        {
+            var task = _remote?.Tasks?.FirstOrDefault(t => t.Id == id);
+            if (_undo.Monotonic() - back.At >= UndoWindows.Window || task is null)
+            {
+                _takenBack.Remove(id); // too late to undo, or the task left the list
+                continue;
+            }
+            if (task.Rev is null || TeamTaskEngine.StatusOf(task) != "review" || task.MyUndo is not { SecondsLeft: > 0, Action: "done" } late)
+            {
+                continue; // the done is not there (yet). (Any new action on the task drops the entry: Act, ActRemote.)
+            }
+            _takenBack.Remove(id);
+            try
+            {
+                var undo = _outbox.AppendTaskAction(id, TaskActions.Undo, undoOf: late.ActivityId);
+                if (back.Before is { } before)
+                {
+                    _undoBefore[undo.Id] = before;
+                }
+                _actions.Add(undo);
+                PendingInOutbox.Add(id);
+            }
+            catch (Exception)
+            {
+                // The file was busy: the task shows as the server has it, with its own Undo.
+            }
         }
     }
 

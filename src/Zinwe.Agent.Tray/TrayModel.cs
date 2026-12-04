@@ -522,6 +522,7 @@ public sealed partial class TrayModel : IDisposable
         try
         {
             var item = _outbox.AppendTaskAction(id, action, note, stepId, stepDone);
+            _takenBack.Remove(id); // the member acted on it again: an earlier take-back no longer speaks for it
             _actions.Add(item);
             PendingInOutbox.Add(id);
             return item;
@@ -1623,7 +1624,9 @@ public sealed partial class TrayModel : IDisposable
         if (t.RemoteId is not null)
         {
             var queued = Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
-            undoable = item is not null && MarkDone(item, queued);
+            // As in RunTaskAct("finish") and TickStep: only a move to "waiting for the OK" gets "Done · Undo"; the part of
+            // a team task that others still work on keeps the old snack (no Undo the task would then refuse as locked).
+            undoable = item is not null && StatusAfter(item) == "review" && MarkDone(item, queued);
         }
         else
         {

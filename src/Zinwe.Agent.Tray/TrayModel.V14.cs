@@ -456,6 +456,7 @@ public sealed partial class TrayModel
         try
         {
             var queued = _outbox.AppendTaskAction(id, a, n, s, done);
+            _takenBack.Remove(id); // the member acted on it again: an earlier take-back no longer speaks for it
             _actions.Add(queued);
             PendingInOutbox.Add(id);
             return queued;
@@ -1201,6 +1202,7 @@ public sealed partial class TrayModel
         if (tasks is not null)
         {
             _undo.Snapshot(tasks.SyncedAt);
+            CatchLateDones();
         }
         _chat = chat;
         _todos = todos;
