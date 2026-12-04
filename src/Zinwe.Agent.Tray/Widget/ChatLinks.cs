@@ -94,24 +94,30 @@ public static partial class ChatLinks
         }
     }
 
-    private static Hyperlink LinkFor(ChatLinkToken t)
+    /// <summary>
+    /// A link, email or phone number as a <see cref="Hyperlink"/>: click opens it (a phone number is copied), right-click
+    /// copies it. v1.6 (CHAT-01): in the link colour (Z.Link), weight 500, as on the WinChat board.
+    /// </summary>
+    internal static Hyperlink LinkFor(ChatLinkToken t)
     {
         var link = new Hyperlink(new Run(t.Text))
         {
-            Foreground = (Application.Current?.TryFindResource("Zinwe.Ink") as System.Windows.Media.Brush)
-                         ?? System.Windows.Media.Brushes.Black,
-            FontWeight = FontWeights.SemiBold,
+            FontWeight = FontWeights.Medium,
             Cursor = Cursors.Hand,
             ToolTip = t.Kind == ChatLinkKind.Phone ? "Click to copy the number" : "Click to open · right-click to copy",
         };
-        var copy = new MenuItem { Header = t.Kind switch
+        link.SetResourceReference(TextElement.ForegroundProperty, "Z.Link");
+        // The menu is made on the right-button press, before it opens on the release: not for every link of a long thread.
+        link.PreviewMouseRightButtonDown += (_, _) =>
         {
-            ChatLinkKind.Url => "Copy link",
-            ChatLinkKind.Email => "Copy email address",
-            _ => "Copy number",
-        } };
-        copy.Click += (_, _) => Copy(t.Text);
-        link.ContextMenu = new ContextMenu { Items = { copy } };
+            if (link.ContextMenu is not null)
+            {
+                return;
+            }
+            var copy = new MenuItem { Header = CopyLabel(t.Kind) };
+            copy.Click += (_, _) => Copy(t.Text);
+            link.ContextMenu = new ContextMenu { Items = { copy } };
+        };
         link.Click += (_, _) =>
         {
             if (t.Kind == ChatLinkKind.Phone)
@@ -125,15 +131,26 @@ public static partial class ChatLinks
         return link;
     }
 
-    private static void Copy(string text)
+    /// <summary>The right-click item on a link: "Copy link", "Copy email address" or "Copy number".</summary>
+    internal static string CopyLabel(ChatLinkKind kind) => kind switch
+    {
+        ChatLinkKind.Url => "Copy link",
+        ChatLinkKind.Email => "Copy email address",
+        _ => "Copy number",
+    };
+
+    /// <summary>Puts <paramref name="text"/> on the clipboard; false when the clipboard is busy (another app holds it).</summary>
+    internal static bool Copy(string text)
     {
         try
         {
             Clipboard.SetText(text);
+            return true;
         }
         catch (System.Runtime.InteropServices.ExternalException)
         {
             // The clipboard is busy (another app holds it); the right-click Copy can be tried again.
+            return false;
         }
     }
 

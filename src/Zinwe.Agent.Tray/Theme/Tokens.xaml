@@ -114,6 +114,8 @@
     <SolidColorBrush x:Key="Z.IconSoft" Color="#E9E9E9" />
     <SolidColorBrush x:Key="Z.CloseFill" Color="#E3E3E3" />
     <SolidColorBrush x:Key="Z.DimCard" Color="#61141210" />
+    <!-- v1.6 (CHAT-01): selected text in a chat bubble, drawn at 0.4 opacity (the app's TextBox selection). -->
+    <SolidColorBrush x:Key="Z.BubbleSelect" Color="#F26A0A" />
 
     <!-- Legacy keys (v1 widget, FeedbackPanel, ChatRow / NotificationRow): mapped onto the v2 palette. -->
     <SolidColorBrush x:Key="Zinwe.White" Color="#FFFFFF" />

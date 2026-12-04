@@ -555,9 +555,8 @@ public partial class ChatView : UserControl
         }
         if (row.Text.Length > 0 || (row.File is null && row.Upload is null))
         {
-            var text = new TextBlock { FontSize = 13.5, TextWrapping = TextWrapping.Wrap, LineHeight = 19 };
-            ChatLinks.SetText(text, row.Text);
-            text.SetResourceReference(TextBlock.ForegroundProperty, "Z.Ink");
+            // v1.6 (CHAT-01): selectable words; links, emails and numbers keep opening / copying, each with a Copy button.
+            var text = BubbleText.Build(row.Text);
             if (row.File is not null || row.Upload is not null)
             {
                 text.Margin = new Thickness(0, 8, 0, 0);

@@ -636,7 +636,7 @@ internal static class TaskPanel
         face.VerticalAlignment = VerticalAlignment.Bottom;
         var texts = new StackPanel();
         texts.Children.Add(Ui.Text(l.Who + " · " + (l.Sending ? "Sending…" : TeamTaskEngine.Clock(l.At)), 11.5, fg: "Z.Muted"));
-        var words = Ui.Text(l.Text, 13.5, wrap: true);
+        var words = BubbleText.Build(l.Text, lineHeight: Math.Round(13.5 * 1.45)); // v1.6 (CHAT-01): selectable, links work, right-click Copy
         words.Margin = new Thickness(0, 3, 0, 0);
         texts.Children.Add(words);
         var bubble = new Border

@@ -51,6 +51,8 @@ internal static class HighContrastTheme
         ["Z.TvNeedsBg"] = "#1F1F1F", ["Z.TvOkBg"] = "#0F1F16", ["Z.TvOkLine"] = "#1F4A32", ["Z.TvPast"] = "#8A4A1C",
         ["Z.TvTrack"] = "#333333", ["Z.TvWorkInk"] = "#FF8A3D", ["Z.TvTodayBg"] = "#3A2414", ["Z.TvMineBg"] = "#3A2414",
         ["Z.TvTheirsBg"] = "#262626",
+        // v1.6 chat bubble selection
+        ["Z.BubbleSelect"] = "#FF8A3D",
         // legacy keys (v1 widget, FeedbackPanel, ChatRow / NotificationRow)
         ["Zinwe.White"] = "#1A1A1A", ["Zinwe.Paper"] = "#0E0E0E", ["Zinwe.Ink"] = "#F5F5F5", ["Zinwe.Muted"] = "#A3A3A3",
         ["Zinwe.Line"] = "#333333", ["Zinwe.LineStrong"] = "#4A4A4A", ["Zinwe.OrangeText"] = "#FF8A3D",
@@ -91,6 +93,8 @@ internal static class HighContrastTheme
         ["Zinwe.OrangeTint"] = Hc.Window, ["Zinwe.OrangeInk"] = Hc.WindowText, ["Zinwe.Ok"] = Hc.WindowText,
         ["Zinwe.OkTint"] = Hc.Window, ["Zinwe.Warn"] = Hc.WindowText, ["Zinwe.WarnTint"] = Hc.Window,
         ["Zinwe.Bad"] = Hc.WindowText, ["Zinwe.BadTint"] = Hc.Window,
+        // v1.6 (CHAT-01): selected text in a chat bubble takes the system's selection colour.
+        ["Z.BubbleSelect"] = Hc.Highlight,
     };
 
     /// <summary>Raised after the palette changed (views that resolved brushes in code re-render).</summary>
