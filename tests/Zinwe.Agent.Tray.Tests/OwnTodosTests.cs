@@ -95,22 +95,40 @@ public sealed class OwnTodosTests : IDisposable
     }
 
     [Fact]
-    public void Done_on_another_pc_arrives_and_a_reopen_from_an_older_pc_does_not_undo_it()
+    public void Done_on_another_pc_arrives_and_an_open_after_the_5_minutes_does_not_undo_it()
     {
         var done = Assert.Single(OwnTodos.Merge([Shared()], [Remote(updated: 1, status: DeviceTodo.Done)], Asha, Now));
         Assert.Equal(MemberTaskStatus.Done, done.Status);
+        Assert.Equal(At(1), done.DoneAt);
 
-        // Done is final (owner rule): a newer "open" (a PC still on 1.3.8 unticked it) keeps it done here, takes the
-        // name and steps, ticks them, and stamps it after the server's copy so Done goes back up and wins there.
-        var kept = Assert.Single(OwnTodos.Merge([done], [Remote(updated: 2, title: "Renamed there", steps: new DeviceTodoStep("One", false))], Asha, Now));
+        // v1.6 (D1): past the 5 minutes, done stays: a newer "open" (a PC still on 1.3.8 unticked it) keeps it done
+        // here, takes the name and steps, ticks them, and stamps it after the server's copy so Done goes back up.
+        var kept = Assert.Single(OwnTodos.Merge([done], [Remote(updated: 7, title: "Renamed there", steps: new DeviceTodoStep("One", false))], Asha, Now));
         Assert.Equal(MemberTaskStatus.Done, kept.Status);
         Assert.Equal("Renamed there", kept.Title);
         Assert.Equal([("One", true)], kept.Steps.Select(s => (s.Label, s.Done)));
         Assert.NotNull(kept.DoneAt);
-        Assert.True(kept.UpdatedAt > At(2));
+        Assert.True(kept.UpdatedAt > At(7));
         Assert.True(OwnTodos.Dirty(kept));
         Assert.Equal(DeviceTodo.Done, OwnTodos.ToWire(kept).Status);
         Assert.Single(OwnTodos.Unsent([kept], new Dictionary<string, DateTimeOffset>(), Asha));
+    }
+
+    [Fact]
+    public void An_open_within_5_minutes_of_the_done_is_an_undo_from_another_pc_and_opens_it_here()
+    {
+        var done = Assert.Single(OwnTodos.Merge([Shared()], [Remote(updated: 1, status: DeviceTodo.Done)], Asha, Now));
+
+        // Undone on the other PC 4 minutes after the done (the server takes it: inside its lock window).
+        var open = Assert.Single(OwnTodos.Merge([done], [Remote(updated: 5, steps: new DeviceTodoStep("One", false))], Asha, Now));
+        Assert.Equal(MemberTaskStatus.New, open.Status);
+        Assert.Null(open.DoneAt);
+        Assert.Equal([("One", false)], open.Steps.Select(s => (s.Label, s.Done)));
+        Assert.False(OwnTodos.Dirty(open)); // the server's copy, as it is: nothing to send back
+
+        // Exactly at 5 minutes still counts (the server's rule: kept done only when later than done + 5 min).
+        var edge = Assert.Single(OwnTodos.Merge([done], [Remote(updated: 6, steps: [new DeviceTodoStep("One", true), new DeviceTodoStep("Two", false)])], Asha, Now));
+        Assert.Equal(MemberTaskStatus.Progress, edge.Status);
     }
 
     [Fact]

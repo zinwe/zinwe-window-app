@@ -144,11 +144,21 @@ public static class OwnerTasks
             "reopen" or "reopened" => $"{ownerFirst} reopened it",
             "cancel" or "cancelled" => $"{ownerFirst} cancelled it",
             "nudge" or "nudged" => $"{ownerFirst} sent a reminder",
+            // v1.6 (TASK-03): an undo, its note the move it took back.
+            "undo" or "undone" => member ? WhoMember(a, "undid Done") : $"{ownerFirst} undid {Undid(a.Note)}",
             "edit" or "edited" or "update" or "updated" => $"{ownerFirst} changed it",
             var other when other.Length > 0 => $"{who}: {other.Replace('_', ' ')}",
             _ => member ? "You updated it" : $"{ownerFirst} updated it",
         };
     }
+
+    private static string Undid(string? action) => (action ?? "").ToLowerInvariant() switch
+    {
+        "approved" or "approve" => "the OK",
+        "reopened" or "reopen" => "the reopen",
+        "cancelled" or "cancel" => "the cancel",
+        _ => "a change",
+    };
 
     /// <summary>"You started it" / "Karan started it" for a member's line (v1.4 names which member when the backend says).</summary>
     private static string WhoMember(DeviceTaskActivity a, string what)
@@ -170,6 +180,7 @@ public static class OwnerTasks
         TaskActions.Tick => "step_done",
         TaskActions.Untick => "step_undone",
         TaskActions.Finish => "finished",
+        TaskActions.Undo => "undone",
         TaskActions.Note when a.StepId is not null => a.StepDone == false ? "step_undone" : "step_done",
         _ => a.Action ?? "",
     };
@@ -178,8 +189,13 @@ public static class OwnerTasks
 
     // ---- The member's actions, shown before the server confirms them ------------------------------------------
 
-    /// <summary>The server's tasks with the member's not-yet-confirmed actions applied, in the order they were made.</summary>
-    public static IReadOnlyList<DeviceTask> Overlay(IReadOnlyList<DeviceTask> tasks, IEnumerable<OutboxReply> actions)
+    /// <summary>
+    /// The server's tasks with the member's not-yet-confirmed actions applied, in the order they were made.
+    /// <paramref name="befores"/> (v1.6): for a queued undo (by its outbox id), the task as it was before the done it
+    /// takes back, so the undo shows at once exactly as the server will restore it.
+    /// </summary>
+    public static IReadOnlyList<DeviceTask> Overlay(IReadOnlyList<DeviceTask> tasks, IEnumerable<OutboxReply> actions,
+        IReadOnlyDictionary<string, DeviceTask>? befores = null)
     {
         var byTask = actions.Where(a => a.IsTaskAction && a.TaskId is not null)
             .OrderBy(a => a.CreatedAtUtc)
@@ -189,11 +205,14 @@ public static class OwnerTasks
         {
             return tasks;
         }
-        return [.. tasks.Select(t => byTask.TryGetValue(t.Id, out var list) ? list.Aggregate(t, Apply) : t)];
+        return [.. tasks.Select(t => byTask.TryGetValue(t.Id, out var list) ? list.Aggregate(t, (x, a) => Apply(x, a, befores)) : t)];
     }
 
     /// <summary>One member action on a task, as the server will apply it (contract FR-20 v2).</summary>
-    public static DeviceTask Apply(DeviceTask t, OutboxReply a)
+    public static DeviceTask Apply(DeviceTask t, OutboxReply a) => Apply(t, a, null);
+
+    /// <summary>One member action on a task; a v1.6 undo puts back <paramref name="befores"/>' copy when there is one.</summary>
+    public static DeviceTask Apply(DeviceTask t, OutboxReply a, IReadOnlyDictionary<string, DeviceTask>? befores)
     {
         var note = string.IsNullOrWhiteSpace(a.Body) ? null : a.Body.Trim();
         var status = t.Status;
@@ -236,6 +255,23 @@ public static class OwnerTasks
             case TaskActions.Cantdo:
                 status = status is "approved" or "cancelled" ? status : "cantdo";
                 t = t with { CantdoNote = note ?? t.CantdoNote, People = Mark(t.People, "cantdo") };
+                break;
+            // v1.6 (TASK-03): the member's done taken back. With the task as it was before it: that, exactly (status,
+            // steps, people); without (the tray restarted since): back to work, their part open again.
+            case TaskActions.Undo:
+                if (befores is not null && befores.TryGetValue(a.Id, out var b))
+                {
+                    status = b.Status;
+                    steps = b.Steps;
+                    helpNote = b.HelpNote;
+                    t = t with { People = b.People, Me = b.Me, CantdoNote = b.CantdoNote, StatusChangedAt = b.StatusChangedAt };
+                }
+                else if (status == "review")
+                {
+                    status = "progress";
+                    t = t with { People = Mark(t.People, "progress") };
+                }
+                t = t with { MyUndo = null };
                 break;
             case TaskActions.Finish:
                 var people = Mark(t.People, "done");
@@ -291,6 +327,12 @@ public static class OwnerTasks
     /// <summary>The task's history already has this action: same name and note, made around then.</summary>
     public static bool ServerHas(DeviceTask t, OutboxReply a)
     {
+        if (a.Action == TaskActions.Undo)
+        {
+            // The server notes the move it undid ("finished"), which the tray doesn't know: the name and time are enough.
+            return (t.Activity ?? []).Any(x => IsMember(x.By) && x.Action == "undone" && x.At >= a.CreatedAtUtc - Skew
+                && (MeId is not { } me || x.MemberId is null || x.MemberId == me));
+        }
         var name = ActivityName(a);
         var note = NoteOf(t, a) ?? "";
         return (t.Activity ?? []).Any(x => IsMember(x.By) && x.Action == name && (x.Note ?? "") == note && x.At >= a.CreatedAtUtc - Skew);

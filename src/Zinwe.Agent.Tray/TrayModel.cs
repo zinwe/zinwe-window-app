@@ -28,8 +28,12 @@ public enum Push { None, Time, Privacy, Settings, Notifications, Help, SharedFil
 /// <summary>Bottom sheets.</summary>
 public enum Sheet { None, Break, Out, Ask, Cant, Note, NewTask, Photo, Feedback, Issue, Leave }
 
-/// <summary>The dark bar at the bottom ("Done: …  Add a note", "Deleted: …  Undo").</summary>
-public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)> Actions, DateTimeOffset Born);
+/// <summary>
+/// The dark bar at the bottom ("Done · Undo", "Deleted: …  Undo"). It goes after <see cref="Ttl"/> (9 s when null).
+/// v1.6: <see cref="Dot"/> = a grey "·" between the words and the action, the words not stretched ("Done · Undo").
+/// </summary>
+public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)> Actions, DateTimeOffset Born,
+    TimeSpan? Ttl = null, bool Dot = false);
 
 /// <summary>The "Add a task for yourself" / "Edit your task" form.</summary>
 public sealed record NewTaskForm(string Title = "", string Due = "today", DateOnly? Date = null, IReadOnlyList<string>? Steps = null, int? EditId = null,
@@ -78,8 +82,8 @@ public sealed partial class TrayModel : IDisposable
     private int? _todosVersion;
     private readonly Dictionary<string, DateTimeOffset> _handed = new(StringComparer.Ordinal);
 
-    // F-16 · a ticked task stays where it was, ticked, for TaskBoard.TickHold, then moves to Done. Done is final (owner
-    // rule): the tick is saved (own to-do) or queued for the owner at once, and is never undone.
+    // F-16 · a ticked task stays where it was, ticked, for TaskBoard.TickHold, then moves to Done. The tick is saved (own
+    // to-do) or queued for the owner at once; v1.6 (TASK-03): it can be undone for 5 minutes (TrayModel.Undo.cs).
     // With each hold, the status the task had before its tick (TaskFilter.HeldWas).
     private readonly Dictionary<int, (DateTimeOffset At, TaskStatusKey? Was)> _holds = [];
     private DateOnly _today = DateOnly.FromDateTime(DateTime.Now);
@@ -228,7 +232,7 @@ public sealed partial class TrayModel : IDisposable
             {
                 return local;
             }
-            var remote = OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions)
+            var remote = OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions, _undoBefore)
                 .Select(d => OwnerTasks.ToMemberTask(d, OwnerFirstStart, Now, queued: PendingInOutbox.Contains(d.Id)));
             return [.. local.Where(t => t.Mine), .. remote];
         }
@@ -317,9 +321,13 @@ public sealed partial class TrayModel : IDisposable
             }
             CheckReminders();
         }
-        if (Snack is { } snack && now - snack.Born > TimeSpan.FromSeconds(9))
+        if (Snack is { } snack && now - snack.Born > (snack.Ttl ?? TimeSpan.FromSeconds(9)))
         {
             CloseSnack();
+        }
+        if (UndoTick())
+        {
+            Raise(); // a task's Undo just locked: the cards and the panel lose it
         }
         Ticked?.Invoke();
     }
@@ -432,6 +440,7 @@ public sealed partial class TrayModel : IDisposable
     /// </summary>
     private async Task RefreshTasksAsync()
     {
+        TakeRefusedUndos(); // v1.6: an undo the server refused: say why
         var outbox = SafePendingActions();
         PendingInOutbox = [.. outbox.Where(a => a.TaskId is not null).Select(a => a.TaskId!.Value)];
         foreach (var a in outbox.Where(a => _actions.All(x => x.Id != a.Id)))
@@ -459,6 +468,7 @@ public sealed partial class TrayModel : IDisposable
         _remote = reply;
         _remoteVersion = reply.Version;
         RetireActions(outbox);
+        UndoSnapshot(reply);
         if (reply.Backend == TaskBackend.On)
         {
             AnnounceTaskChanges(reply.Tasks ?? []);
@@ -1595,24 +1605,31 @@ public sealed partial class TrayModel : IDisposable
     }
 
     /// <summary>
-    /// Done (F-16), and final (owner rule: done work is in the day's reports, so a tick is never undone, own to-dos
-    /// included). The task stays where it is, ticked, for <see cref="TaskBoard.TickHold"/>, then moves to Done. An own
+    /// Done (F-16). The task stays where it is, ticked, for <see cref="TaskBoard.TickHold"/>, then moves to Done. An own
     /// to-do is saved at once; an owner's task is queued for the owner at once ("Waiting for {owner}'s OK" when it needs
-    /// one). Changed later? The snack, the row and the details card offer Add a note instead of Undo.
+    /// one). v1.6 (TASK-03, D1): no longer final. The snack says "Done · Undo" for 3 s and the task can be undone for 5
+    /// minutes (<see cref="UndoDone"/>), own to-dos included; an owner's task on a backend without undo keeps the old
+    /// snack (Add a note).
     /// </summary>
-    public void DoneTask(MemberTask t)
+    /// <param name="before">An own to-do as it was before this tick (its last step ticked just now), when not <paramref name="t"/>.</param>
+    public void DoneTask(MemberTask t, MemberTask? before = null)
     {
         if (_holds.ContainsKey(t.Id) || TaskBoard.Ticked(t))
         {
             return; // already ticked (a second tap on a card drawn before the first)
         }
+        var item = Item(t.Id);
+        var undoable = false;
         if (t.RemoteId is not null)
         {
-            Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
+            var queued = Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
+            undoable = item is not null && MarkDone(item, queued);
         }
         else
         {
+            _ownBefore[t.Id] = before ?? t;
             Change(t, x => TaskBoard.MarkDone(x, Now));
+            undoable = t.Mine;
         }
         _holds[t.Id] = (Now, TaskBoard.StatusOf(t));
         if (FocusId == t.Id)
@@ -1620,20 +1637,28 @@ public sealed partial class TrayModel : IDisposable
             FocusId = null;
         }
         var id = t.Id;
+        if (undoable)
+        {
+            UndoToast(id);
+            return;
+        }
         var text = (t.NeedsOk ? $"Sent to {OwnerFirst} to check: " : "Done: ") + t.Title;
         ShowSnack(text, [("Add a note", () => OpenNote(id))]);
     }
 
     /// <summary>
-    /// The round tick on a task row: an open task is marked done; a ticked one opens Add a note (done is final, so
-    /// it never reopens); a cancelled one does nothing.
+    /// The round tick on a task row: an open task is marked done; a ticked one is undone while its Undo window is open
+    /// (v1.6), else opens Add a note; a cancelled one does nothing.
     /// </summary>
     public void ToggleTick(MemberTask t)
     {
-        switch (TaskBoard.TickActionOf(t, Holding))
+        switch (TaskBoard.TickActionOf(t, Holding, Item(t.Id) is { } i && UndoLeft(i) > 0))
         {
             case TickAction.MarkDone:
                 DoneTask(t);
+                break;
+            case TickAction.Undo:
+                UndoDone(t.Id);
                 break;
             case TickAction.AddNote:
                 OpenNote(t.Id);
@@ -2239,10 +2264,10 @@ public sealed partial class TrayModel : IDisposable
 
     // ---- Snack ------------------------------------------------------------------------------------
 
-    public void ShowSnack(string text, IReadOnlyList<(string, Action)> actions)
+    public void ShowSnack(string text, IReadOnlyList<(string, Action)> actions, TimeSpan? ttl = null, bool dot = false)
     {
         CommitIfSnackIsEndDay();
-        Snack = new Snack(text, actions, Now);
+        Snack = new Snack(text, actions, Now, ttl, dot);
         Raise();
     }
 

@@ -360,6 +360,13 @@ internal static class TaskPanel
             row.Children.Add(Tv.Btn("Cancel", false, () => m.StartPanelCard(null)));
             inner.Children.Add(row);
         }
+        else if (!it.Own && UndoButton.For(it, m) is { } undo)
+        {
+            // v1.6 (TASK-03): an owner's task just finished on this PC: only "Undo m:ss" here for 5 minutes.
+            var row = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+            row.Children.Add(undo);
+            inner.Children.Add(row);
+        }
         else if (h.Buttons.Count > 0)
         {
             var row = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };

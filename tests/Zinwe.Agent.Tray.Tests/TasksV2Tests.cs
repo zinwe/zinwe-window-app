@@ -192,37 +192,42 @@ public sealed class TasksV2Tests
         Assert.Equal((MemberTaskStatus.Done, (DateTimeOffset?)Now), (done.Status, done.DoneAt));
     }
 
-    // ---- Done is final (owner rule): a tick is never undone, it offers Add a note ------------------------------
+    // ---- v1.6 (TASK-03, D1): Undo for 5 minutes, then the tick offers Add a note ------------------------------
 
     [Fact]
-    public void A_tick_on_an_open_task_marks_it_done_and_on_a_ticked_one_opens_add_a_note_never_reopen()
+    public void A_tick_on_an_open_task_marks_it_done_and_on_a_ticked_one_opens_undo_while_open_else_add_a_note()
     {
         var open = Own(1, Today);
         Assert.Equal(TickAction.MarkDone, TaskBoard.TickActionOf(open));
 
-        // Own to-dos included: done is in the reports.
-        Assert.Equal(TickAction.AddNote, TaskBoard.TickActionOf(TaskBoard.MarkDone(open, Now)));
-        // Ticked a moment ago (still in place): Add a note, not Undo.
+        // Own to-dos included: done is in the reports. Inside the 5 minutes the tick undoes it; after, Add a note.
+        var done = TaskBoard.MarkDone(open, Now);
+        Assert.Equal(TickAction.Undo, TaskBoard.TickActionOf(done, undoOpen: true));
+        Assert.Equal(TickAction.AddNote, TaskBoard.TickActionOf(done));
+        // Ticked a moment ago (still in place): Add a note, or Undo while it may be undone.
         Assert.Equal(TickAction.AddNote, TaskBoard.TickActionOf(open, new HashSet<int> { 1 }));
+        Assert.Equal(TickAction.Undo, TaskBoard.TickActionOf(open, new HashSet<int> { 1 }, undoOpen: true));
         // An owner's task waiting for the OK, or approved: Add a note.
         var owner = open with { Mine = false, RemoteId = 9, Id = -9, NeedsOk = true };
         Assert.Equal(TickAction.AddNote, TaskBoard.TickActionOf(TaskBoard.MarkDone(owner, Now)));
         Assert.Equal(TickAction.AddNote, TaskBoard.TickActionOf(owner with { Status = MemberTaskStatus.Approved }));
-        // Called off by the owner: nothing to tick or note.
-        Assert.Equal(TickAction.None, TaskBoard.TickActionOf(owner with { Status = MemberTaskStatus.Cancelled }));
+        // Called off by the owner: nothing to tick or note (and nothing to undo).
+        Assert.Equal(TickAction.None, TaskBoard.TickActionOf(owner with { Status = MemberTaskStatus.Cancelled }, undoOpen: true));
     }
 
     [Fact]
-    public void Nothing_reopens_a_done_task_any_more()
+    public void Undo_replaces_done_is_final_and_the_old_one_tap_reopen_stays_gone()
     {
-        // The old one-tap "reopen" (TaskBoard.Reopen) and the model's Undo / Reopen paths are gone.
+        // The old one-tap "reopen" (TaskBoard.Reopen, the model's ReopenTask / EndHold) stays gone: v1.6 has one
+        // way back, Undo, inside 5 minutes; after that only the owner reopens.
         Assert.Null(typeof(TaskBoard).GetMethod("Reopen"));
-        foreach (var name in new[] { "UndoDone", "ReopenTask", "EndHold" })
+        foreach (var name in new[] { "ReopenTask", "EndHold" })
         {
             Assert.Null(typeof(TrayModel).GetMethod(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
                 | System.Reflection.BindingFlags.Instance));
         }
-        Assert.Contains("stay done", TaskBoard.DoneStaysDone);
+        Assert.NotNull(typeof(TrayModel).GetMethod("UndoDone"));
+        Assert.Null(typeof(TaskBoard).GetField("DoneStaysDone"));
     }
 
     // ---- Filters: All's calendar and Done's status menu --------------------------------------------------------

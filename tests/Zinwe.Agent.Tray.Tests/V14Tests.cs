@@ -19,10 +19,31 @@ namespace Zinwe.Agent.Tray.Tests;
 /// resources in light and dark. Set ZINWE_V14_SHOTS to a folder to also get PNGs of each view.
 /// </summary>
 [Collection(WpfCollection.Name)]
-public sealed class V14Tests
+public sealed class V14Tests : IDisposable
 {
     private const long Priya = 4, Karan = 5, Emily = 6, Fatima = 9;
     private static readonly DateTimeOffset Now = DateTimeOffset.Now;
+
+    // The member's chat prefs and admin chat from temp files: the real ones changed the unread counts here (and were read).
+    private readonly string _prefsDir = Path.Combine(Path.GetTempPath(), "zinwe-v14-" + Guid.NewGuid().ToString("N"));
+
+    public V14Tests()
+    {
+        Directory.CreateDirectory(_prefsDir);
+        ChatPrefs.PathOverride = Path.Combine(_prefsDir, "chat-prefs.json");
+    }
+
+    public void Dispose()
+    {
+        ChatPrefs.PathOverride = null;
+        try
+        {
+            Directory.Delete(_prefsDir, true);
+        }
+        catch (IOException)
+        {
+        }
+    }
 
     private static DeviceTask Lumen(params bool[] done) => new(
         6, "Launch the Lumen landing page", Status: "progress", InOrder: true, Mode: "all", GroupId: 3, Priority: "high",
@@ -98,7 +119,7 @@ public sealed class V14Tests
                 Application.ResourceAssembly ??= typeof(App).Assembly;
                 var app = Application.Current as App ?? new App();
                 app.InitializeComponent();
-                var store = new NotificationStore();
+                var store = new NotificationStore(Path.Combine(_prefsDir, "notifications.json")); // never the member's own
                 using var watcher = new NotificationWatcher(store, TimeSpan.FromMinutes(5));
                 using var model = new TrayModel(store, watcher, () => Task.FromResult<string?>(null));
                 Seed(model);

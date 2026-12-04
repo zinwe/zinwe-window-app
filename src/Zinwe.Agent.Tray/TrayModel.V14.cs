@@ -116,7 +116,7 @@ public sealed partial class TrayModel
             }
             if (RemoteOn)
             {
-                foreach (var d in OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions))
+                foreach (var d in OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions, _undoBefore))
                 {
                     list.Add(new TaskItem(OwnerTasks.IdOf(d.Id), d, Ctx(d, own: false), null));
                 }
@@ -199,8 +199,8 @@ public sealed partial class TrayModel
     public int ChipCount(TaskChip chip) => TaskItems.Count(i => InChip(i, chip, Now));
 
     /// <summary>
-    /// The Tasks tab's sections: Needs you · Waiting, each open before done and newest created first; or Done, latest
-    /// done first (v1.6, TASK-01: <see cref="TaskOrder"/>).
+    /// The Tasks tab's sections: Needs you · Waiting, each open before done and newest created first; or, on Done,
+    /// Waiting for OK · Done, each latest done first (v1.6, TASK-01: <see cref="TaskOrder"/>, the OK'd WinTasks board).
     /// </summary>
     public IReadOnlyList<(string Name, string Sub, IReadOnlyList<TaskItem> Items)> TaskSections
     {
@@ -210,13 +210,14 @@ public sealed partial class TrayModel
             var q = TaskQuery.Trim();
             var matching = TaskItems.Where(i => InChip(i, Chip, now) && (q.Length == 0 || i.Task.Title.Contains(q, StringComparison.CurrentCultureIgnoreCase)));
             var shown = Chip == TaskChip.Done ? TaskOrder.Done(matching) : TaskOrder.Open(matching);
+            // The Done chip (v1.6 board): "Waiting for OK" (the owner checks it next), then what is done.
             var defs = Chip == TaskChip.Done
-                ? new[] { (TaskBucket.Done, "Done", OwnerFirstStart + " gave the OK") }
-                : [(TaskBucket.Needs, "Needs you", "Your turn, new, or sent back"), (TaskBucket.Wait, "Waiting", "On a teammate or on " + OwnerFirst)];
+                ? new[] { ("ok", "Waiting for OK", OwnerFirstStart + " checks it next"), ("done", "Done", OwnerFirstStart + " gave the OK") }
+                : [("needs", "Needs you", "Your turn, new, or sent back"), ("wait", "Waiting", "On a teammate or on " + OwnerFirst)];
             var sections = new List<(string, string, IReadOnlyList<TaskItem>)>();
-            foreach (var (bucket, name, sub) in defs)
+            foreach (var (key, name, sub) in defs)
             {
-                var rows = shown.Where(i => TeamTaskEngine.Bucket(i.Task, i.Ctx) == bucket).ToList();
+                var rows = shown.Where(i => SectionKey(i) == key).ToList();
                 if (rows.Count > 0)
                 {
                     sections.Add((name, sub, rows));
@@ -225,6 +226,13 @@ public sealed partial class TrayModel
             return sections;
         }
     }
+
+    private static string SectionKey(TaskItem i) => TeamTaskEngine.Bucket(i.Task, i.Ctx) switch
+    {
+        TaskBucket.Needs => "needs",
+        TaskBucket.Wait => "wait",
+        _ => TeamTaskEngine.StatusOf(i.Task) == "review" ? "ok" : "done",
+    };
 
     /// <summary>Tasks waiting on the member (not their own to-dos): Home's Needs you rows, newest created first (TASK-01).</summary>
     public IReadOnlyList<TaskItem> NeedsYouTasks => TaskOrder.Open(WaitingOnMe());
@@ -367,8 +375,17 @@ public sealed partial class TrayModel
                 }
                 break;
             case "finish":
-                ActRemote(item, TaskActions.Finish);
-                ShowSnack(TeamTaskEngine.Team(item.Task, item.Ctx) ? "Your part is done." : $"Done. {OwnerFirstStart} gives the OK next.", [("OK", CloseSnack)]);
+                var finished = ActRemote(item, TaskActions.Finish);
+                // v1.6: a move to "waiting for the OK" can be undone for 5 minutes ("Done · Undo"); a part of a team
+                // task (others still at it) keeps its words.
+                if (StatusAfter(item) == "review" && MarkDone(item, finished))
+                {
+                    UndoToast(item.Key);
+                }
+                else
+                {
+                    ShowSnack(TeamTaskEngine.Team(item.Task, item.Ctx) ? "Your part is done." : $"Done. {OwnerFirstStart} gives the OK next.", [("OK", CloseSnack)]);
+                }
                 break;
         }
         Raise();
@@ -398,27 +415,42 @@ public sealed partial class TrayModel
             SaveOwn(toggled with { Queued = Offline || own.Queued });
             if (TaskBoard.AllStepsDone(toggled))
             {
-                DoneTask(toggled); // the last step of an own to-do: done
+                DoneTask(toggled, own); // the last step of an own to-do: done (Undo puts that step back)
                 return;
             }
             Raise();
             return;
         }
-        ActRemote(item, TaskActions.Tick, stepId: row.Id);
-        var after = OwnerTasks.Overlay([item.Task], _actions.Where(a => a.TaskId == item.Task.Id)).FirstOrDefault();
-        if (after is not null && TeamTaskEngine.StatusOf(after) == "review")
+        var ticked = ActRemote(item, TaskActions.Tick, stepId: row.Id);
+        if (StatusAfter(item) == "review")
         {
-            ShowSnack($"All done. Waiting for {OwnerFirst}’s OK.", [("OK", CloseSnack)]);
+            // The tick that settles it: "Done · Undo" for 3 s (v1.6), on a backend without undo the old words.
+            if (MarkDone(item, ticked))
+            {
+                UndoToast(item.Key);
+            }
+            else
+            {
+                ShowSnack($"All done. Waiting for {OwnerFirst}’s OK.", [("OK", CloseSnack)]);
+            }
         }
         Raise();
     }
 
-    /// <summary>Queue a member action on an owner's task in the words this backend takes (v1.4, or 1.3 for an older one).</summary>
-    private void ActRemote(TaskItem item, string action, string? note = null, long? stepId = null)
+    /// <summary>The status a task has now, with every action the member queued on it applied.</summary>
+    private string? StatusAfter(TaskItem item) =>
+        OwnerTasks.Overlay([item.Task], _actions.Where(a => a.TaskId == item.Task.Id), _undoBefore).FirstOrDefault() is { } after
+            ? TeamTaskEngine.StatusOf(after) : null;
+
+    /// <summary>
+    /// Queue a member action on an owner's task in the words this backend takes (v1.4, or 1.3 for an older one). The
+    /// queued item, or null (not an owner's task, or the file was busy).
+    /// </summary>
+    private OutboxReply? ActRemote(TaskItem item, string action, string? note = null, long? stepId = null)
     {
         if (item.RemoteId is not { } id)
         {
-            return;
+            return null;
         }
         var (a, n, s, done) = TaskActions.ForBackend(action, note, stepId, TeamTaskEngine.IsTeamShape(item.Task));
         try
@@ -426,10 +458,11 @@ public sealed partial class TrayModel
             var queued = _outbox.AppendTaskAction(id, a, n, s, done);
             _actions.Add(queued);
             PendingInOutbox.Add(id);
+            return queued;
         }
         catch (Exception)
         {
-            // the file is busy: the member can press again
+            return null; // the file is busy: the member can press again
         }
     }
 
@@ -1165,6 +1198,10 @@ public sealed partial class TrayModel
         StatusKnown = true;
         _remote = tasks;
         _remoteVersion = tasks?.Version;
+        if (tasks is not null)
+        {
+            _undo.Snapshot(tasks.SyncedAt);
+        }
         _chat = chat;
         _todos = todos;
         _todosVersion = todos?.Version;

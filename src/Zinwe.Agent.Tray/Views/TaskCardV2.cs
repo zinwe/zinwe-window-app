@@ -88,7 +88,14 @@ internal static class TaskCardV2
             Grid.SetColumn(count, 1);
             foot.Children.Add(count);
         }
-        if (h.Buttons.FirstOrDefault() is { } b)
+        if (UndoButton.For(it, m, compact: true) is { } undo)
+        {
+            // v1.6 (TASK-03): just finished on this PC: "Undo m:ss" in place of the task's button for 5 minutes.
+            undo.Margin = new Thickness(6, 0, 0, 0);
+            Grid.SetColumn(undo, 2);
+            foot.Children.Add(undo);
+        }
+        else if (h.Buttons.FirstOrDefault() is { } b)
         {
             var btn = Tv.Btn(b.Label, b.Primary, () => m.RunTaskAct(it, b.Act), b.Label + ": " + t.Title, compact: true);
             btn.Margin = new Thickness(6, 0, 0, 0);

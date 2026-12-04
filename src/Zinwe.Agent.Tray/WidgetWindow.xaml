@@ -325,14 +325,19 @@
                         <Border.Effect>
                             <DropShadowEffect BlurRadius="30" ShadowDepth="10" Opacity="0.5" Direction="270" />
                         </Border.Effect>
+                        <!-- v1.6: "Done · Undo" (a snack with a dot): the words keep their width, the grey dot, then the action. -->
                         <Grid>
                             <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition x:Name="SnackTextColumn" Width="*" />
                                 <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition x:Name="SnackRestColumn" Width="Auto" />
                             </Grid.ColumnDefinitions>
                             <TextBlock x:Name="SnackText" FontSize="12.5" Foreground="White" TextWrapping="Wrap" VerticalAlignment="Center"
                                        LineHeight="17" Margin="0,6" AutomationProperties.LiveSetting="Polite" />
-                            <StackPanel x:Name="SnackActions" Grid.Column="1" Orientation="Horizontal" Margin="8,0,0,0" />
+                            <TextBlock x:Name="SnackDot" Grid.Column="1" Text="·" FontSize="12.5" Foreground="#A3A3A3" VerticalAlignment="Center"
+                                       Margin="8,0,-10,0" Visibility="Collapsed" AutomationProperties.Name="" />
+                            <StackPanel x:Name="SnackActions" Grid.Column="2" Orientation="Horizontal" Margin="8,0,0,0" />
                         </Grid>
                     </Border>
 
