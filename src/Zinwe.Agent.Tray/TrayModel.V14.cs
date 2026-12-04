@@ -198,15 +198,18 @@ public sealed partial class TrayModel
 
     public int ChipCount(TaskChip chip) => TaskItems.Count(i => InChip(i, chip, Now));
 
-    /// <summary>The Tasks tab's sections: Needs you · Waiting (or Done), each sorted by when it's due.</summary>
+    /// <summary>
+    /// The Tasks tab's sections: Needs you · Waiting, each open before done and newest created first; or Done, latest
+    /// done first (v1.6, TASK-01: <see cref="TaskOrder"/>).
+    /// </summary>
     public IReadOnlyList<(string Name, string Sub, IReadOnlyList<TaskItem> Items)> TaskSections
     {
         get
         {
             var now = Now;
             var q = TaskQuery.Trim();
-            var shown = TaskItems.Where(i => InChip(i, Chip, now) && (q.Length == 0 || i.Task.Title.Contains(q, StringComparison.CurrentCultureIgnoreCase)))
-                .OrderBy(i => TeamTaskEngine.Rank(i.Task, now)).ThenBy(i => i.Key).ToList();
+            var matching = TaskItems.Where(i => InChip(i, Chip, now) && (q.Length == 0 || i.Task.Title.Contains(q, StringComparison.CurrentCultureIgnoreCase)));
+            var shown = Chip == TaskChip.Done ? TaskOrder.Done(matching) : TaskOrder.Open(matching);
             var defs = Chip == TaskChip.Done
                 ? new[] { (TaskBucket.Done, "Done", OwnerFirstStart + " gave the OK") }
                 : [(TaskBucket.Needs, "Needs you", "Your turn, new, or sent back"), (TaskBucket.Wait, "Waiting", "On a teammate or on " + OwnerFirst)];
@@ -223,17 +226,18 @@ public sealed partial class TrayModel
         }
     }
 
-    /// <summary>Tasks waiting on the member (not their own to-dos): the Home focus and Needs you rows.</summary>
-    public IReadOnlyList<TaskItem> NeedsYouTasks =>
-        [.. TaskItems.Where(i => !i.Own && TeamTaskEngine.Bucket(i.Task, i.Ctx) == TaskBucket.Needs)
-            .OrderBy(i => TeamTaskEngine.Rank(i.Task, Now)).ThenBy(i => i.Key)];
+    /// <summary>Tasks waiting on the member (not their own to-dos): Home's Needs you rows, newest created first (TASK-01).</summary>
+    public IReadOnlyList<TaskItem> NeedsYouTasks => TaskOrder.Open(WaitingOnMe());
+
+    private IEnumerable<TaskItem> WaitingOnMe() => TaskItems.Where(i => !i.Own && TeamTaskEngine.Bucket(i.Task, i.Ctx) == TaskBucket.Needs);
 
     /// <summary>Home's focus (engine_win.js): your turn to tick first, then a sent-back task, then one in progress, else the next new one.</summary>
     public TaskItem? FocusItem
     {
         get
         {
-            var open = NeedsYouTasks;
+            // Its own rule (unchanged by TASK-01): among the tasks waiting on the member, by when they're due.
+            var open = WaitingOnMe().OrderBy(i => TeamTaskEngine.Rank(i.Task, Now)).ThenBy(i => i.Key).ToList();
             string Label(TaskItem i) => i.Happen.Buttons.FirstOrDefault()?.Label ?? "";
             return open.FirstOrDefault(i => Label(i).StartsWith("Tick", StringComparison.Ordinal))
                 ?? open.FirstOrDefault(i => Label(i).StartsWith("Start again", StringComparison.Ordinal))
