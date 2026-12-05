@@ -182,6 +182,33 @@ public sealed partial class BackendClient
         }
     }
 
+    /// <summary>The biggest preview answer read (a title, a site and an icon address are a few hundred bytes).</summary>
+    internal const int MaxPreviewBytes = 64 * 1024;
+
+    /// <summary>
+    /// v1.7 (CHAT-03) · GET /api/chat/preview/?url= (D9, SSRF-guarded on the server): a 200 with a title and a site is the
+    /// card; any other answer (404, 401/403 from a backend whose route doesn't take this PC's token, the route not built
+    /// yet) is null = no card. Unlike the other device calls a 401 here never means "removed": the route is optional.
+    /// 429 and 5xx throw <see cref="HttpRequestException"/> (asked again later), like a network failure.
+    /// </summary>
+    public async Task<LinkPreview?> GetLinkPreviewAsync(string deviceToken, string url, CancellationToken ct)
+    {
+        using var message = new HttpRequestMessage(HttpMethod.Get, "api/chat/preview/?url=" + Uri.EscapeDataString(url));
+        message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Device", deviceToken);
+        using var response = await _http.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, ct);
+        var code = (int)response.StatusCode;
+        if (code == 429 || code >= 500)
+        {
+            throw new HttpRequestException($"Link preview: the backend answered {code}.", null, response.StatusCode);
+        }
+        if (response.StatusCode != HttpStatusCode.OK || response.Content.Headers.ContentLength > MaxPreviewBytes)
+        {
+            return null;
+        }
+        var bytes = await response.Content.ReadAsByteArrayAsync(ct);
+        return bytes.Length > MaxPreviewBytes ? null : LinkPreviews.Parse(System.Text.Encoding.UTF8.GetString(bytes));
+    }
+
     /// <summary>A write on one conversation's own route: a 404 there means that conversation was deleted (v1.4.1).</summary>
     private static ChatWriteOutcome ConversationOutcome(HttpResponseMessage response) =>
         response.StatusCode == HttpStatusCode.NotFound ? ChatWriteOutcome.Gone : Outcome(response);

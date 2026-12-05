@@ -131,6 +131,17 @@ builder.Services.AddSingleton(sp =>
         sp.GetRequiredService<MessageOutbox>(), sp.GetRequiredService<IWidgetFolder>(), sp.GetRequiredService<Zinwe.Agent.Core.Chat.IUserFiles>(),
         sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Chat.ChatFileSync>>(), DataDirectory(sp));
 });
+// v1.7 (CHAT-03): link preview cards for the tray's chat bubbles (pipe "preview"), asked of the backend only while this PC
+// is connected; a 401 on that optional route never counts as "removed".
+builder.Services.AddSingleton(sp =>
+{
+    var state = sp.GetRequiredService<AgentStateHolder>();
+    var identity = sp.GetRequiredService<IdentityStore>();
+    return new Zinwe.Agent.Core.Chat.LinkPreviewSource(
+        sp.GetRequiredService<BackendClient>(),
+        () => state.Current.State == Zinwe.Agent.Core.Ipc.AgentState.Connected ? identity.Load()?.DeviceToken : null,
+        sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Chat.LinkPreviewSource>>());
+});
 // The special-day logo (Zingle) for the tray's title bar: the public api/auth/zingle/ checked hourly (ZingleWorker), files
 // cached in the data folder and copied into the member's widget folder for the tray.
 builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Zingles.ZingleSync(

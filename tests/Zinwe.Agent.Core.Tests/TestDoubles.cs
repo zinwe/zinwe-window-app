@@ -9,7 +9,7 @@ namespace Zinwe.Agent.Core.Tests;
 
 /// <summary>A request as the fake backend saw it (captured before the client disposes the message).</summary>
 internal sealed record SeenRequest(HttpMethod Method, string Path, string Body, long? ContentLength, string? AuthScheme, string? AuthParameter,
-    string? ContentType = null, string? Host = null, byte[]? Bytes = null);
+    string? ContentType = null, string? Host = null, byte[]? Bytes = null, string? Query = null);
 
 /// <summary>Programmable backend: <c>Respond</c> decides each response; every request is recorded.</summary>
 internal sealed class FakeBackend : HttpMessageHandler
@@ -36,7 +36,8 @@ internal sealed class FakeBackend : HttpMessageHandler
             request.Headers.Authorization?.Parameter,
             request.Content?.Headers.ContentType?.MediaType,
             request.RequestUri.Host,
-            bytes);
+            bytes,
+            request.RequestUri.Query);
         Requests.Add(seen);
         return Respond(seen);
     }

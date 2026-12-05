@@ -20,11 +20,11 @@ public static class PipeProtocol
     /// <summary>
     /// A tray→service request. <see cref="Email"/>/<see cref="MemberId"/> are set only for "enroll";
     /// <see cref="Usage"/> only for "usage"; <see cref="Picture"/> only for "picture" (FR-44, trailing and optional:
-    /// older services ignore it).
+    /// older services ignore it); <see cref="Url"/> only for "preview" (v1.7).
     /// </summary>
     public sealed record Request(
         string Type, string? Email = null, string? MemberId = null, IReadOnlyList<ForegroundReport>? Usage = null,
-        PictureChoice? Picture = null, string? Focus = null, Chat.FileAsk? File = null);
+        PictureChoice? Picture = null, string? Focus = null, Chat.FileAsk? File = null, string? Url = null);
 
     /// <summary>
     /// The longest request line the service reads. A "picture" request carries a ≤ 150 KB JPEG as base64 (≈ 200 KB);
@@ -81,6 +81,12 @@ public static class PipeProtocol
         /// an image's preview). Asked only of a service whose status has <see cref="AgentStatus.FilesVersion"/>.
         /// </summary>
         public const string Files = "files";
+        /// <summary>
+        /// v1.7 (CHAT-03): the preview card of a link in a chat bubble (<see cref="Chat.LinkPreviewReply"/>);
+        /// <see cref="Request.Url"/> names it. The service asks the backend once per address and remembers the answer. An
+        /// older service answers "not supported" (the tray then shows plain links and stops asking).
+        /// </summary>
+        public const string Preview = "preview";
     }
 
     /// <summary>
@@ -124,6 +130,11 @@ public static class PipeProtocol
 
     /// <summary>A "files" reply. A <see cref="NotSupported"/> ack reads as <c>Supported = false</c>.</summary>
     public static Chat.ChatFilesReply? DeserializeFiles(string line) => JsonSerializer.Deserialize(line, PipeJsonContext.Default.ChatFilesReply);
+
+    public static string Serialize(Chat.LinkPreviewReply reply) => JsonSerializer.Serialize(reply, PipeJsonContext.Default.LinkPreviewReply);
+
+    /// <summary>A "preview" reply. A <see cref="NotSupported"/> ack reads as <c>Supported = false</c>.</summary>
+    public static Chat.LinkPreviewReply? DeserializePreview(string line) => JsonSerializer.Deserialize(line, PipeJsonContext.Default.LinkPreviewReply);
 
     /// <summary>Server side: read one request line. Returns null on a malformed or empty request.</summary>
     public static async Task<Request?> ReadRequestAsync(StreamReader reader, CancellationToken ct)
@@ -251,6 +262,26 @@ public static class AgentPipeClient
     }
 
     /// <summary>
+    /// v1.7 (CHAT-03): the preview card of <paramref name="url"/>. Null when the service isn't reachable (ask again later);
+    /// <c>Supported = false</c> from a service without previews.
+    /// </summary>
+    public static async Task<Chat.LinkPreviewReply?> GetLinkPreviewAsync(string url, TimeSpan timeout, CancellationToken ct = default) =>
+        ParsePreview(await ExchangeAsync(new PipeProtocol.Request(PipeProtocol.RequestTypes.Preview, Url: url), timeout, ct));
+
+    /// <summary>A reply line → a preview reply; null for nothing or garbage; a "not supported" answer reads as <c>Supported = false</c>.</summary>
+    internal static Chat.LinkPreviewReply? ParsePreview(string? line)
+    {
+        try
+        {
+            return line is null ? null : PipeProtocol.DeserializePreview(line) ?? new Chat.LinkPreviewReply(false);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
     /// FR-44: set or remove the member's picture. Null when the service isn't reachable; an older service answers
     /// "not supported" (or closes the pipe: null too). Accepted = queued, it shows on the next status.
     /// </summary>
@@ -323,4 +354,5 @@ public static class AgentPipeClient
 [JsonSerializable(typeof(Chat.ChatReply))]
 [JsonSerializable(typeof(Chat.ChatFilesReply))]
 [JsonSerializable(typeof(Chat.FileAsk))]
+[JsonSerializable(typeof(Chat.LinkPreviewReply))]
 internal sealed partial class PipeJsonContext : JsonSerializerContext;

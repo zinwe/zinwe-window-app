@@ -28,7 +28,8 @@ internal sealed partial class PipeServer(
     AgentStateHolder state, MemberCredentialSource credentials, Update.AgentUpdater updater, ILogger<PipeServer> logger,
     Zinwe.Agent.Core.Tasks.TaskSync tasks, Zinwe.Agent.Core.Tasks.TodoSync todos, Zinwe.Agent.Core.Pictures.PictureSync pictures,
     Zinwe.Agent.Core.Zingles.ZingleSync zingles, Zinwe.Agent.Core.Chat.TeamChatSync teamChat,
-    Zinwe.Agent.Core.Chat.ChatFileSync files, Zinwe.Agent.Core.Features.Web.ForegroundInbox? inbox = null)
+    Zinwe.Agent.Core.Chat.ChatFileSync files, Zinwe.Agent.Core.Chat.LinkPreviewSource previews,
+    Zinwe.Agent.Core.Features.Web.ForegroundInbox? inbox = null)
     : BackgroundService
 {
     private const int MaxInstances = 8;
@@ -120,6 +121,11 @@ internal sealed partial class PipeServer(
                 {
                     // v1.5: file sharing; a download or preview the tray asks for is fetched on the files loop.
                     await writer.WriteLineAsync(PipeProtocol.Serialize(files.Ask(request.File)).AsMemory(), cts.Token);
+                }
+                else if (request.Type == PipeProtocol.RequestTypes.Preview)
+                {
+                    // v1.7 (CHAT-03): a chat link's preview card, from the cache or one backend ask (at most 4 s).
+                    await writer.WriteLineAsync(PipeProtocol.Serialize(await previews.AskAsync(request.Url, cts.Token)).AsMemory(), cts.Token);
                 }
                 else if (request.Type == PipeProtocol.RequestTypes.Todos)
                 {
