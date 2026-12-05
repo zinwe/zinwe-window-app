@@ -82,21 +82,25 @@ public static class OwnTodos
 
     /// <summary>
     /// A to-do from the server over what this PC has (<paramref name="t"/> is a new row, or the older local one).
-    /// Done is final (owner rule): a newer copy that says open (a PC still on 1.3.8 unticked it) never reopens a to-do
-    /// that is done here. Its name, date and steps are taken; it stays done with its steps ticked, and is stamped just
-    /// after the server's copy, so Done goes back up and wins there too.
+    /// v1.6 (TASK-03, D1): done may be undone for 5 minutes, then it stays done (the server's to-do lock is the same).
+    /// A newer copy that says open, changed within 5 minutes of the done here, is an Undo (from another PC): the to-do
+    /// opens again. Later than that (or a done with no time), done stays: its name, date and steps are taken; it stays
+    /// done with its steps ticked, and is stamped just after the server's copy, so Done goes back up and wins there too.
     /// </summary>
     private static MemberTask Apply(MemberTask t, DeviceTodo d, long? member, DateOnly today, DateTimeOffset now)
     {
         var (due, key) = DueOf(d.DueDate, today);
         var steps = (d.Steps ?? []).Select(s => new TaskStep(s.Title, s.Done)).ToList();
-        var keepDone = d.Status != DeviceTodo.Done && TaskBoard.Finished(t);
+        var undone = t.DoneAt is { } doneAt && d.UpdatedAt <= doneAt + TaskActions.UndoWindow;
+        var keepDone = d.Status != DeviceTodo.Done && TaskBoard.Finished(t) && !undone;
         if (keepDone)
         {
             steps = [.. steps.Select(s => s with { Done = true })];
         }
         var status = d.Status == DeviceTodo.Done ? MemberTaskStatus.Done
             : keepDone ? t.Status
+            : TaskBoard.Finished(t) && t.Status != MemberTaskStatus.Cancelled // undone on another PC: open again
+                ? steps.Any(s => s.Done) && !steps.All(s => s.Done) ? MemberTaskStatus.Progress : MemberTaskStatus.New
             : t.Status == MemberTaskStatus.New && steps.Any(s => s.Done) ? MemberTaskStatus.Progress
             : t.Status;
         var applied = t with

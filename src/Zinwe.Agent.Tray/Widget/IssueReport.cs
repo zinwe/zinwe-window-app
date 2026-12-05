@@ -78,7 +78,9 @@ public static class IssueReport
     /// The request the agent posts. The description is trimmed and capped at the backend's limit; a screenshot over
     /// <see cref="MemberIssueRequest.MaxScreenshotBytes"/> is left out rather than refused with the report.
     /// </summary>
-    public static MemberIssueRequest Build(string description, string screen, byte[]? png, string? appVersion = null, string? os = null)
+    /// <param name="kind">v1.6 HOME-01: "question" or "idea"; null = a problem (left out, as an old backend expects).</param>
+    public static MemberIssueRequest Build(string description, string screen, byte[]? png, string? appVersion = null, string? os = null,
+        string? kind = null)
     {
         var text = description.Trim();
         if (text.Length > MemberIssueRequest.MaxDescriptionLength)
@@ -87,6 +89,6 @@ public static class IssueReport
         }
         var shot = png is { Length: > 0 } bytes && bytes.Length <= MemberIssueRequest.MaxScreenshotBytes ? Convert.ToBase64String(bytes) : null;
         return new MemberIssueRequest(text, MemberIssueRequest.WindowPage,
-            new MemberIssueContext(appVersion ?? AgentInfo.Version, os ?? RuntimeInformation.OSDescription, screen), shot);
+            new MemberIssueContext(appVersion ?? AgentInfo.Version, os ?? RuntimeInformation.OSDescription, screen), shot, kind);
     }
 }

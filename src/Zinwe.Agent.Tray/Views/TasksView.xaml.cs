@@ -6,7 +6,7 @@ namespace Zinwe.Agent.Tray.Views;
 /// <summary>
 /// Tasks v1.4 (prototype WinApp board, engine_win.js renderVals): search + "+ Add", the chips All · Today · Upcoming ·
 /// Done with counts, and the member's cards under "Needs you" (a button for you, your own open to-dos) and "Waiting" (on
-/// a teammate or on the owner); Done lists what the owner gave the OK. The list is rebuilt only when what it shows
+/// a teammate or on the owner); Done lists what waits for the owner's OK, then what is done (v1.6). The list is rebuilt only when what it shows
 /// changed, so the 5 s status poll keeps its scroll and focus.
 /// </summary>
 public partial class TasksView : UserControl
@@ -40,7 +40,7 @@ public partial class TasksView : UserControl
         var counts = new[] { TaskChip.All, TaskChip.Today, TaskChip.Upcoming, TaskChip.Done }.Select(c => (c, m.ChipCount(c))).ToList();
         var sig = string.Join("|", counts.Select(c => c.Item2)) + $"|{m.Chip}|{m.TaskQuery}|{m.Now:yyyyMMddHHmm}|{m.OwnerFirst}|{m.Status?.ChatVersion}"
             + string.Join("#", sections.Select(s => s.Name + ":" + string.Join(",", s.Items.Select(i =>
-                System.Text.Json.JsonSerializer.Serialize(i.Task) + i.Ctx.GroupName + m.TaskChatSummary(i)))));
+                System.Text.Json.JsonSerializer.Serialize(i.Task) + i.Ctx.GroupName + m.TaskChatSummary(i) + (m.UndoLeft(i) > 0 ? "|undo" : "")))));
         if (sig == _shown)
         {
             return;
@@ -80,7 +80,7 @@ public partial class TasksView : UserControl
         (EmptyTitle.Text, EmptyText.Text) = m.TaskQuery.Trim().Length > 0
             ? ("No tasks match “" + m.TaskQuery.Trim() + "”", "Try another word, or clear the search.")
             : m.Chip == TaskChip.Done
-                ? ("Nothing approved yet", $"Tasks {m.OwnerFirst} approves show up here.")
+                ? ("Nothing done yet", "Tasks you finish show up here.")
                 : ("All clear", "Nothing needs you right now.");
     }
 

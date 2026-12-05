@@ -121,16 +121,26 @@ public sealed class TaskSync
                     finished.Add(item.Id); // nothing any backend could take: drop it
                     continue;
                 }
-                var (outcome, task) = await _backend.PostTaskActionAsync(
-                    deviceToken, id, item.Action!, item.Body, item.StepId, item.StepDone, ct);
-                finished.Add(item.Id); // stored or refused for good: either way, never again
-                if (outcome == TaskActionOutcome.Refused)
+                var result = await _backend.SendTaskActionAsync(
+                    deviceToken, id, item.Action!, item.Body, item.StepId, item.StepDone, item.UndoOf, ct);
+                var task = result.Task ?? result.Refusal?.Task;
+                if (result.Outcome == TaskActionOutcome.Refused && item.Action == TaskActions.Undo)
                 {
-                    _logger.LogWarning("The backend refused task action {Action} on task {TaskId}; dropping it", item.Action, id);
+                    // v1.6: a refused undo stays (marked) so the widget can say why; never posted again.
+                    _logger.LogInformation("The backend refused an undo on task {TaskId} ({Code})", id, result.Refusal?.Code ?? "no code");
+                    _outbox.MarkTaskActionRefused(item.Id, result.Refusal?.Detail ?? result.Refusal?.Code);
                 }
-                else if (task is not null)
+                else
                 {
-                    Replace(task);
+                    finished.Add(item.Id); // stored or refused for good: either way, never again
+                    if (result.Outcome == TaskActionOutcome.Refused)
+                    {
+                        _logger.LogWarning("The backend refused task action {Action} on task {TaskId}; dropping it", item.Action, id);
+                    }
+                }
+                if (task is not null)
+                {
+                    Replace(task); // the answer (or a refused undo's 409) is the freshest view of that task
                 }
             }
         }

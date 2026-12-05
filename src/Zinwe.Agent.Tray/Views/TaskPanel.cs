@@ -360,6 +360,13 @@ internal static class TaskPanel
             row.Children.Add(Tv.Btn("Cancel", false, () => m.StartPanelCard(null)));
             inner.Children.Add(row);
         }
+        else if (!it.Own && UndoButton.For(it, m) is { } undo)
+        {
+            // v1.6 (TASK-03): an owner's task just finished on this PC: only "Undo m:ss" here for 5 minutes.
+            var row = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
+            row.Children.Add(undo);
+            inner.Children.Add(row);
+        }
         else if (h.Buttons.Count > 0)
         {
             var row = new WrapPanel { Margin = new Thickness(0, 12, 0, 0) };
@@ -636,7 +643,7 @@ internal static class TaskPanel
         face.VerticalAlignment = VerticalAlignment.Bottom;
         var texts = new StackPanel();
         texts.Children.Add(Ui.Text(l.Who + " · " + (l.Sending ? "Sending…" : TeamTaskEngine.Clock(l.At)), 11.5, fg: "Z.Muted"));
-        var words = Ui.Text(l.Text, 13.5, wrap: true);
+        var words = BubbleText.Build(l.Text, lineHeight: Math.Round(13.5 * 1.45)); // v1.6 (CHAT-01): selectable, links work, right-click Copy
         words.Margin = new Thickness(0, 3, 0, 0);
         texts.Children.Add(words);
         var bubble = new Border

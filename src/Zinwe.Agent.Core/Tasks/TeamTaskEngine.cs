@@ -483,9 +483,13 @@ public static class TeamTaskEngine
     private static string NextOn(string nextOn) =>
         DateOnly.TryParse(nextOn, CultureInfo.InvariantCulture, out var d) ? d.ToString("ddd d MMM", CultureInfo.InvariantCulture) : nextOn;
 
-    /// <summary>Which of the member's lists the task is in (tvBucket).</summary>
+    /// <summary>
+    /// Which of the member's lists the task is in (tvBucket). v1.6 (TASK-01, contract tasks.md section 6.1, the OK'd
+    /// WinTasks board): waiting for the owner's OK counts as done for the member, so it sits on the Done tab (where its
+    /// Undo is), not under Waiting.
+    /// </summary>
     public static TaskBucket Bucket(DeviceTask t, TaskContext c) =>
-        IsFinished(t) ? TaskBucket.Done
+        IsFinished(t) || StatusOf(t) == "review" ? TaskBucket.Done
         : c.Own ? TaskBucket.Needs
         : Happen(t, c).Buttons.Count > 0 ? TaskBucket.Needs
         : TaskBucket.Wait;

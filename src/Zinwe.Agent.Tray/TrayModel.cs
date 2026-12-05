@@ -26,10 +26,14 @@ public enum TaskPop { None, Calendar, Status }
 public enum Push { None, Time, Privacy, Settings, Notifications, Help, SharedFiles }
 
 /// <summary>Bottom sheets.</summary>
-public enum Sheet { None, Break, Out, Ask, Cant, Note, NewTask, Photo, Feedback, Issue, Leave }
+public enum Sheet { None, Break, Out, Ask, Cant, Note, NewTask, Photo, Feedback, Issue, Leave, Support }
 
-/// <summary>The dark bar at the bottom ("Done: …  Add a note", "Deleted: …  Undo").</summary>
-public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)> Actions, DateTimeOffset Born);
+/// <summary>
+/// The dark bar at the bottom ("Done · Undo", "Deleted: …  Undo"). It goes after <see cref="Ttl"/> (9 s when null).
+/// v1.6: <see cref="Dot"/> = a grey "·" between the words and the action, the words not stretched ("Done · Undo").
+/// </summary>
+public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)> Actions, DateTimeOffset Born,
+    TimeSpan? Ttl = null, bool Dot = false);
 
 /// <summary>The "Add a task for yourself" / "Edit your task" form.</summary>
 public sealed record NewTaskForm(string Title = "", string Due = "today", DateOnly? Date = null, IReadOnlyList<string>? Steps = null, int? EditId = null,
@@ -78,8 +82,8 @@ public sealed partial class TrayModel : IDisposable
     private int? _todosVersion;
     private readonly Dictionary<string, DateTimeOffset> _handed = new(StringComparer.Ordinal);
 
-    // F-16 · a ticked task stays where it was, ticked, for TaskBoard.TickHold, then moves to Done. Done is final (owner
-    // rule): the tick is saved (own to-do) or queued for the owner at once, and is never undone.
+    // F-16 · a ticked task stays where it was, ticked, for TaskBoard.TickHold, then moves to Done. The tick is saved (own
+    // to-do) or queued for the owner at once; v1.6 (TASK-03): it can be undone for 5 minutes (TrayModel.Undo.cs).
     // With each hold, the status the task had before its tick (TaskFilter.HeldWas).
     private readonly Dictionary<int, (DateTimeOffset At, TaskStatusKey? Was)> _holds = [];
     private DateOnly _today = DateOnly.FromDateTime(DateTime.Now);
@@ -228,7 +232,7 @@ public sealed partial class TrayModel : IDisposable
             {
                 return local;
             }
-            var remote = OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions)
+            var remote = OwnerTasks.Overlay(_remote!.Tasks ?? [], _actions, _undoBefore)
                 .Select(d => OwnerTasks.ToMemberTask(d, OwnerFirstStart, Now, queued: PendingInOutbox.Contains(d.Id)));
             return [.. local.Where(t => t.Mine), .. remote];
         }
@@ -317,9 +321,13 @@ public sealed partial class TrayModel : IDisposable
             }
             CheckReminders();
         }
-        if (Snack is { } snack && now - snack.Born > TimeSpan.FromSeconds(9))
+        if (Snack is { } snack && now - snack.Born > (snack.Ttl ?? TimeSpan.FromSeconds(9)))
         {
             CloseSnack();
+        }
+        if (UndoTick())
+        {
+            Raise(); // a task's Undo just locked: the cards and the panel lose it
         }
         Ticked?.Invoke();
     }
@@ -432,6 +440,7 @@ public sealed partial class TrayModel : IDisposable
     /// </summary>
     private async Task RefreshTasksAsync()
     {
+        TakeRefusedUndos(); // v1.6: an undo the server refused: say why
         var outbox = SafePendingActions();
         PendingInOutbox = [.. outbox.Where(a => a.TaskId is not null).Select(a => a.TaskId!.Value)];
         foreach (var a in outbox.Where(a => _actions.All(x => x.Id != a.Id)))
@@ -459,6 +468,7 @@ public sealed partial class TrayModel : IDisposable
         _remote = reply;
         _remoteVersion = reply.Version;
         RetireActions(outbox);
+        UndoSnapshot(reply);
         if (reply.Backend == TaskBackend.On)
         {
             AnnounceTaskChanges(reply.Tasks ?? []);
@@ -512,6 +522,7 @@ public sealed partial class TrayModel : IDisposable
         try
         {
             var item = _outbox.AppendTaskAction(id, action, note, stepId, stepDone);
+            _takenBack.Remove(id); // the member acted on it again: an earlier take-back no longer speaks for it
             _actions.Add(item);
             PendingInOutbox.Add(id);
             return item;
@@ -1595,24 +1606,33 @@ public sealed partial class TrayModel : IDisposable
     }
 
     /// <summary>
-    /// Done (F-16), and final (owner rule: done work is in the day's reports, so a tick is never undone, own to-dos
-    /// included). The task stays where it is, ticked, for <see cref="TaskBoard.TickHold"/>, then moves to Done. An own
+    /// Done (F-16). The task stays where it is, ticked, for <see cref="TaskBoard.TickHold"/>, then moves to Done. An own
     /// to-do is saved at once; an owner's task is queued for the owner at once ("Waiting for {owner}'s OK" when it needs
-    /// one). Changed later? The snack, the row and the details card offer Add a note instead of Undo.
+    /// one). v1.6 (TASK-03, D1): no longer final. The snack says "Done · Undo" for 3 s and the task can be undone for 5
+    /// minutes (<see cref="UndoDone"/>), own to-dos included; an owner's task on a backend without undo keeps the old
+    /// snack (Add a note).
     /// </summary>
-    public void DoneTask(MemberTask t)
+    /// <param name="before">An own to-do as it was before this tick (its last step ticked just now), when not <paramref name="t"/>.</param>
+    public void DoneTask(MemberTask t, MemberTask? before = null)
     {
         if (_holds.ContainsKey(t.Id) || TaskBoard.Ticked(t))
         {
             return; // already ticked (a second tap on a card drawn before the first)
         }
+        var item = Item(t.Id);
+        var undoable = false;
         if (t.RemoteId is not null)
         {
-            Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
+            var queued = Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
+            // As in RunTaskAct("finish") and TickStep: only a move to "waiting for the OK" gets "Done · Undo"; the part of
+            // a team task that others still work on keeps the old snack (no Undo the task would then refuse as locked).
+            undoable = item is not null && StatusAfter(item) == "review" && MarkDone(item, queued);
         }
         else
         {
+            _ownBefore[t.Id] = before ?? t;
             Change(t, x => TaskBoard.MarkDone(x, Now));
+            undoable = t.Mine;
         }
         _holds[t.Id] = (Now, TaskBoard.StatusOf(t));
         if (FocusId == t.Id)
@@ -1620,20 +1640,28 @@ public sealed partial class TrayModel : IDisposable
             FocusId = null;
         }
         var id = t.Id;
+        if (undoable)
+        {
+            UndoToast(id);
+            return;
+        }
         var text = (t.NeedsOk ? $"Sent to {OwnerFirst} to check: " : "Done: ") + t.Title;
         ShowSnack(text, [("Add a note", () => OpenNote(id))]);
     }
 
     /// <summary>
-    /// The round tick on a task row: an open task is marked done; a ticked one opens Add a note (done is final, so
-    /// it never reopens); a cancelled one does nothing.
+    /// The round tick on a task row: an open task is marked done; a ticked one is undone while its Undo window is open
+    /// (v1.6), else opens Add a note; a cancelled one does nothing.
     /// </summary>
     public void ToggleTick(MemberTask t)
     {
-        switch (TaskBoard.TickActionOf(t, Holding))
+        switch (TaskBoard.TickActionOf(t, Holding, Item(t.Id) is { } i && UndoLeft(i) > 0))
         {
             case TickAction.MarkDone:
                 DoneTask(t);
+                break;
+            case TickAction.Undo:
+                UndoDone(t.Id);
                 break;
             case TickAction.AddNote:
                 OpenNote(t.Id);
@@ -2089,13 +2117,61 @@ public sealed partial class TrayModel : IDisposable
     /// <summary>True when the running service posts issue reports (an older one would never send them).</summary>
     public bool IssuesOn => Status?.Issues == true;
 
+    // v1.6 HOME-01: which issue sheet is open (Report a problem, Ask a question, Request a feature).
+    private string _issueMode = SupportMenu.Problem;
+
+    /// <summary>The issue sheet's words and kind as it is open now.</summary>
+    public IssueMode IssueSheet => SupportMenu.Mode(_issueMode, OwnerFirst);
+
     /// <summary>The form, with the window captured first, before the sheet covers it.</summary>
     public void OpenIssue()
     {
+        _issueMode = SupportMenu.Problem;
         _issueScreen = IssueReport.Screen(Tab, Push);
         IssueShot = CaptureWindow?.Invoke();
         OpenSheet(Sheet.Issue);
     }
+
+    // ---- Help and support on Home (v1.6 HOME-01) ---------------------------------------------------
+
+    /// <summary>The five rows of the Help and support sheet.</summary>
+    public IReadOnlyList<SupportRow> SupportRows => SupportMenu.Rows(OwnerFirst);
+
+    /// <summary>Support (Home's header): the window is captured first, so a problem report carries Home as it was.</summary>
+    public void OpenSupport()
+    {
+        _issueScreen = IssueReport.Screen(Tab, Push);
+        IssueShot = CaptureWindow?.Invoke();
+        OpenSheet(Sheet.Support);
+    }
+
+    /// <summary>One row of Help and support: the issue sheet in its mode, the help centre, or the owner's chat.</summary>
+    public void SupportGo(string key)
+    {
+        switch (key)
+        {
+            case SupportMenu.Problem or SupportMenu.Ask or SupportMenu.Idea:
+                _issueMode = key;
+                OpenSheet(Sheet.Issue); // the screenshot taken when Support opened
+                break;
+            case SupportMenu.Help:
+                CloseSheet();
+                OpenHelpCentre(SupportMenu.HelpUrl);
+                break;
+            case SupportMenu.Billing:
+                // Billing is the owner's: their chat, with the question started. Nothing goes to Zinwe.
+                Draft = SupportMenu.BillingDraft(Avatars.First(Status?.OwnerName));
+                Go(Tab.Chat);
+                if (TeamChatOn)
+                {
+                    OpenConv("admin");
+                }
+                break;
+        }
+    }
+
+    /// <summary>Opens a page in the member's browser (a test swaps it so no browser opens).</summary>
+    internal Action<string> OpenHelpCentre { get; set; } = OpenLink;
 
     /// <summary>
     /// Queues the report in the outbox, with the screenshot the form kept (the window as it was, or one the member
@@ -2104,9 +2180,10 @@ public sealed partial class TrayModel : IDisposable
     /// </summary>
     public string? SendIssue(string description, byte[]? screenshot)
     {
+        var mode = IssueSheet;
         if (string.IsNullOrWhiteSpace(description))
         {
-            return "Tell us what went wrong.";
+            return mode.Empty;
         }
         if (!IssuesOn)
         {
@@ -2115,7 +2192,7 @@ public sealed partial class TrayModel : IDisposable
         }
         try
         {
-            if (_outbox.AppendIssue(IssueReport.Build(description, _issueScreen, screenshot)) is null)
+            if (_outbox.AppendIssue(IssueReport.Build(description, _issueScreen, screenshot, kind: mode.Kind)) is null)
             {
                 return "Your report couldn’t be saved on this PC. Try again.";
             }
@@ -2239,10 +2316,10 @@ public sealed partial class TrayModel : IDisposable
 
     // ---- Snack ------------------------------------------------------------------------------------
 
-    public void ShowSnack(string text, IReadOnlyList<(string, Action)> actions)
+    public void ShowSnack(string text, IReadOnlyList<(string, Action)> actions, TimeSpan? ttl = null, bool dot = false)
     {
         CommitIfSnackIsEndDay();
-        Snack = new Snack(text, actions, Now);
+        Snack = new Snack(text, actions, Now, ttl, dot);
         Raise();
     }
 

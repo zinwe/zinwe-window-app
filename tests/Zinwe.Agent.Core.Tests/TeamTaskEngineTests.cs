@@ -87,6 +87,9 @@ public sealed class TeamTaskEngineTests
         var t = Lumen("review", true, true, true, true);
         Assert.Equal("You’re done. Waiting for Ananya’s OK.", TeamTaskEngine.Happen(t, Ctx).Text);
         Assert.Equal(new TaskPill("Waiting for OK", TaskTone.Ok), TeamTaskEngine.Pill(t, Ctx));
+        // v1.6 board (WinTasks): done on the member's side, so the Done tab lists it, under "Waiting for OK".
+        Assert.Equal(TaskBucket.Done, TeamTaskEngine.Bucket(t, Ctx));
+        Assert.Equal(TaskBucket.Done, TeamTaskEngine.Bucket(t with { Status = "approved" }, Ctx));
     }
 
     [Fact]

@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using Zinwe.Agent.Core.Chat;
 using Zinwe.Agent.Core.Tasks;
+using Zinwe.Agent.Tray.Widget;
 
 namespace Zinwe.Agent.Tray.Views;
 
@@ -501,11 +502,15 @@ public sealed class TeamThreadView : UserControl
                 .Res(Border.BorderBrushProperty, "Z.Orange").Res(Border.BackgroundProperty, "Z.Fill");
             inner.Children.Add(quote);
         }
-        TextBlock? body;
+        // v1.6 (CHAT-01): the words are selectable (BubbleText); the right-click on them is Copy, then the line's menu.
+        var menuable = !l.Sending && !msg.Deleted && msg.Id > 0;
+        Func<BubbleText, IReadOnlyList<MenuEntry>>? lineMenu = menuable ? box => LineMenu(m, l, box) : null;
+        FrameworkElement? body;
         if (msg.Deleted)
         {
-            body = Ui.Text(ChatEdits.DeletedText, 13.5, fg: "Z.Muted", wrap: true);
-            body.FontStyle = FontStyles.Italic;
+            var gone = Ui.Text(ChatEdits.DeletedText, 13.5, fg: "Z.Muted", wrap: true);
+            gone.FontStyle = FontStyles.Italic;
+            body = gone;
         }
         else if (l.Batch is { Count: > 1 } batch)
         {
@@ -513,7 +518,7 @@ public sealed class TeamThreadView : UserControl
             var grid = FileCard.BatchGrid(m, batch, l.Mine ? null : l.Who, l.Mine);
             grid.Margin = new Thickness(0, showName ? 4 : 0, 0, 0);
             inner.Children.Add(grid);
-            body = batch[^1].Caption is { Length: > 0 } caption ? BodyText(caption, names, 13.5) : null;
+            body = batch[^1].Caption is { Length: > 0 } caption ? BubbleText.Build(caption, names, 13.5, lineMenu) : null;
         }
         else if (msg.File is { } file)
         {
@@ -521,16 +526,16 @@ public sealed class TeamThreadView : UserControl
             var card = FileCard.Line(m, file, l.Mine ? null : l.Who, l.Mine);
             card.Margin = new Thickness(0, showName ? 4 : 0, 0, 0);
             inner.Children.Add(card);
-            body = file.Caption is { Length: > 0 } fileCaption ? BodyText(fileCaption, names, 13.5) : null;
+            body = file.Caption is { Length: > 0 } fileCaption ? BubbleText.Build(fileCaption, names, 13.5, lineMenu) : null;
         }
         else if (l.Upload is { } upload)
         {
             inner.Children.Add(FileCard.Pending(m, upload));
-            body = upload.Body.Length > 0 ? BodyText(upload.Body, names, 13.5) : null;
+            body = upload.Body.Length > 0 ? BubbleText.Build(upload.Body, names, 13.5, lineMenu) : null;
         }
         else
         {
-            body = BodyText(msg.Body, names, 13.5);
+            body = BubbleText.Build(msg.Body, names, 13.5, lineMenu);
         }
         if (body is not null)
         {
@@ -593,7 +598,7 @@ public sealed class TeamThreadView : UserControl
             }
         }
         column.Children.Add(meta);
-        if (!l.Sending && !msg.Deleted && msg.Id > 0)
+        if (menuable)
         {
             // Filled when it opens (a right-click), not for every line on every render.
             var menu = new ContextMenu();
@@ -623,31 +628,45 @@ public sealed class TeamThreadView : UserControl
         return row;
     }
 
-    /// <summary>The line's right-click menu: Reply · Edit · Delete (own, 15 min) · Report (someone else's).</summary>
-    internal static void FillLineMenu(ContextMenu menu, TrayModel m, TeamLine l)
+    /// <summary>The line's right-click menu (see <see cref="LineMenu"/>), as menu items.</summary>
+    internal static void FillLineMenu(ContextMenu menu, TrayModel m, TeamLine l, BubbleText? box = null) =>
+        BubbleText.Materialize(menu, LineMenu(m, l, box));
+
+    /// <summary>
+    /// The line's right-click menu: Copy (v1.6, CHAT-01: the words selected in <paramref name="box"/>, else the whole
+    /// message; not on a deleted or unsent line) · Reply · Edit · Delete (own, 15 min) · Report (someone else's).
+    /// </summary>
+    internal static IReadOnlyList<MenuEntry> LineMenu(TrayModel m, TeamLine l, BubbleText? box = null)
     {
         var msg = l.Message;
-        menu.Items.Clear();
-        void Add(string label, Action run)
+        var items = new List<MenuEntry>();
+        if (!msg.Deleted && !l.Sending)
         {
-            var item = new MenuItem { Header = label };
-            item.Click += (_, _) => run();
-            menu.Items.Add(item);
+            var whole = LineText(l);
+            items.Add(BubbleText.CopyEntry(() => ChatLinks.Copy(box?.CopyText ?? whole)));
         }
-        Add("Reply", () => m.StartTeamReply(msg));
+        items.Add(new("Reply", () => m.StartTeamReply(msg)));
         if (l.CanChange)
         {
             if (msg.File is null)
             {
-                Add("Edit", () => m.StartEdit(msg));
+                items.Add(new("Edit", () => m.StartEdit(msg)));
             }
-            Add("Delete for everyone", () => m.AskDelete(msg));
+            items.Add(new("Delete for everyone", () => m.AskDelete(msg)));
         }
         if (!l.Mine && !msg.ByOwner)
         {
-            Add("Report this message", () => m.OpenReport(m.ChatOpen ?? "", msg));
+            items.Add(new("Report this message", () => m.OpenReport(m.ChatOpen ?? "", msg)));
         }
+        return items;
     }
+
+    /// <summary>A line's own words: the caption of a file or a batch, else the message.</summary>
+    internal static string LineText(TeamLine l) =>
+        l.Batch is { Count: > 0 } batch ? batch[^1].Caption ?? ""
+        : l.Message.File is { } file ? file.Caption ?? ""
+        : l.Upload is { } upload ? upload.Body
+        : l.Message.Body;
 
     private void BuildComposer(TrayModel m, bool canPost, string note)
     {

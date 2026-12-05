@@ -161,6 +161,8 @@ public sealed record AgentMessage(
 /// v1.4 (team tasks) adds the trailing fields: several people (<paramref name="People"/>), "any one of them" tasks
 /// (<paramref name="Mode"/>), steps in order, step owners, the task chat summary and the device's own <paramref name="Me"/>
 /// block. A 1.3 backend leaves them out: the task is then one person's (this member's), steps are anyone's.
+/// v1.6 (TASK-03) adds <paramref name="Rev"/> (goes up on every change; a backend without it has no undo) and
+/// <paramref name="MyUndo"/> (this member's own done that may still be undone, or null).
 /// </summary>
 public sealed record DeviceTask(
     long Id,
@@ -189,7 +191,18 @@ public sealed record DeviceTask(
     DateTimeOffset? NudgedAt = null,
     DeviceTaskChat? Chat = null,
     long? Member = null,
-    DeviceTaskMe? Me = null);
+    DeviceTaskMe? Me = null,
+    long? Rev = null,
+    DeviceTaskUndo? MyUndo = null);
+
+/// <summary>
+/// v1.6 (TASK-03) · <c>my_undo</c> on a task: the caller's newest status move that may still be undone. Undo it with
+/// <see cref="TaskActions.Undo"/> and <c>undo_of</c> = <paramref name="ActivityId"/>. <paramref name="SecondsLeft"/> is
+/// counted on the server's clock when the answer was made: count down from when it arrived, never from
+/// <paramref name="Until"/> against this PC's clock.
+/// </summary>
+/// <param name="Action">The activity it undoes: "done" or "finished" for a member.</param>
+public sealed record DeviceTaskUndo(long ActivityId = 0, string Action = "", DateTimeOffset? Until = null, int SecondsLeft = 0);
 
 /// <summary>v1.4 · one person on a task: <paramref name="State"/> is sent | seen | progress | done | help | cantdo;
 /// <paramref name="Note"/> their help / can't-do reason while it stands.</summary>
@@ -227,18 +240,31 @@ public sealed record DeviceTaskStep(long Id, string Title = "", bool Done = fals
     DateTimeOffset? DoneAt = null);
 
 /// <summary>One line of a task's history: <paramref name="By"/> is "owner" or "member"; v1.4 may say which member (<paramref name="MemberId"/>, <paramref name="MemberName"/>).</summary>
+/// <remarks>v1.6 (TASK-03): <paramref name="Id"/> (what <c>undo_of</c> names), <paramref name="UndoUntil"/> and
+/// <paramref name="UndoneAt"/>; an undo itself is logged as "undone", its note the action it undid.</remarks>
 public sealed record DeviceTaskActivity(DateTimeOffset At, string By = "", string Action = "", string? Note = null,
-    long? MemberId = null, string? MemberName = null);
+    long? MemberId = null, string? MemberName = null, long? Id = null, DateTimeOffset? UndoUntil = null, DateTimeOffset? UndoneAt = null);
 
 /// <summary>
 /// POST /api/devices/tasks/&lt;id&gt;/action/ — what the member did: "seen" | "accept" | "start" | "help" | "done" |
 /// "note". A step tick is "note" with <paramref name="StepId"/> + <paramref name="StepDone"/>. Empty parts are left out.
+/// v1.6: "undo" with <paramref name="UndoOf"/> = <see cref="DeviceTaskUndo.ActivityId"/> (left out: the server undoes
+/// the member's latest undoable move on the task).
 /// </summary>
 public sealed record TaskActionRequest(
     string Action,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Note = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? StepId = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? StepDone = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? StepDone = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? UndoOf = null);
+
+/// <summary>
+/// v1.6 (TASK-03) · a refused undo: 409 {code, detail, task}. <paramref name="Code"/> is one of
+/// <see cref="TaskActions.UndoLocked"/>, <see cref="TaskActions.UndoConflict"/>, "undo_not_yours", "nothing_to_undo";
+/// <paramref name="Detail"/> the backend's own sentence ("This task is locked. Ask Ananya to reopen it."),
+/// <paramref name="Task"/> the task as it is now.
+/// </summary>
+public sealed record TaskActionRefusal(string? Code = null, string? Detail = null, DeviceTask? Task = null);
 
 /// <summary>
 /// The member's task actions (the contract's names). 1.3: seen · accept · start · help · done · note (a step tick is
@@ -258,9 +284,18 @@ public static class TaskActions
     public const string Untick = "untick";
     public const string Cantdo = "cantdo";
     public const string Finish = "finish";
+    /// <summary>v1.6 (TASK-03): take back the member's own done / finish within 5 minutes (a backend with <see cref="DeviceTask.Rev"/>).</summary>
+    public const string Undo = "undo";
+
+    /// <summary>v1.6: why an undo was refused (409 <c>code</c>): past the 5 minutes, or someone changed the task since.</summary>
+    public const string UndoLocked = "undo_locked";
+    public const string UndoConflict = "undo_conflict";
+
+    /// <summary>How long a member may undo their done (the server's UNDO_WINDOW).</summary>
+    public static readonly TimeSpan UndoWindow = TimeSpan.FromMinutes(5);
 
     public static bool IsKnown(string? action) => action is Seen or Accept or Start or Help or Done or Note
-        or Tick or Untick or Cantdo or Finish;
+        or Tick or Untick or Cantdo or Finish or Undo;
 
     /// <summary>
     /// What to post for <paramref name="action"/>: as is to a v1.4 backend (<paramref name="teamTasks"/>), else the 1.3
@@ -519,12 +554,19 @@ public sealed record MemberFeedbackRequest(int Rating, string Message);
 /// <paramref name="ScreenshotB64"/> is a PNG of the window, base64 (at most <see cref="MaxScreenshotBytes"/> decoded);
 /// left out when the member didn't attach one.
 /// </summary>
+/// <remarks>v1.6 (HOME-01): <paramref name="Kind"/> = "problem" | "question" | "idea" (<see cref="KindQuestion"/>,
+/// <see cref="KindIdea"/>); left out when null, so an older backend files it as a problem.</remarks>
 public sealed record MemberIssueRequest(
     string Description,
     string Page,
     MemberIssueContext Context,
-    [property: JsonPropertyName("screenshot_b64"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ScreenshotB64 = null)
+    [property: JsonPropertyName("screenshot_b64"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ScreenshotB64 = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Kind = null)
 {
+    public const string KindProblem = "problem";
+    public const string KindQuestion = "question";
+    public const string KindIdea = "idea";
+
     public const string WindowPage = "Zinwe window";
     public const int MaxDescriptionLength = 2000;
     public const int MaxScreenshotBytes = 5 * 1024 * 1024;
@@ -553,6 +595,7 @@ public sealed record EventUploadResponse(int Accepted, int Duplicates);
 [JsonSerializable(typeof(DeviceTask))]
 [JsonSerializable(typeof(DeviceTask[]))]
 [JsonSerializable(typeof(TaskActionRequest))]
+[JsonSerializable(typeof(TaskActionRefusal))]
 [JsonSerializable(typeof(DeviceTodo))]
 [JsonSerializable(typeof(DeviceTodo[]))]
 [JsonSerializable(typeof(DeviceTodoList))]

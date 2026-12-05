@@ -19,6 +19,9 @@ namespace Zinwe.Agent.Core.Messages;
 /// service that knows them is running.
 /// <see cref="Refused"/> marks a chat reply the backend turned down for good: it stays here, shown as "Not sent", and
 /// isn't posted again until the member presses Retry.
+/// v1.6 (TASK-03): a task action "undo" carries <see cref="UndoOf"/> (the activity to undo, or null = the latest). A
+/// refused undo stays here marked <see cref="Refused"/> with the backend's sentence in <see cref="Error"/>, never posted
+/// again, until the widget has told the member and removed it.
 /// </summary>
 public sealed record OutboxReply(
     string Id, string Body, DateTimeOffset CreatedAtUtc, string Kind = OutboxReply.ReplyKind, int? Rating = null,
@@ -26,7 +29,7 @@ public sealed record OutboxReply(
     string? TodoId = null, string? ChatKey = null, long? MessageId = null, long? MemberId = null,
     string? FilePath = null, string? FileName = null, long? FileSize = null, string? FileId = null, DateTimeOffset? UploadedAt = null,
     string? Error = null, string? BatchId = null, string? Mime = null, string? ThumbB64 = null, int? Width = null, int? Height = null,
-    double? DurationS = null, bool Copied = false)
+    double? DurationS = null, bool Copied = false, long? UndoOf = null)
 {
     /// <summary>
     /// v1.5 · a file to send in a chat: <see cref="ChatKey"/> ("conv:12", "direct:4", or <see cref="AdminKey"/> for the admin
@@ -179,10 +182,12 @@ public sealed class MessageOutbox
     /// Queue what the member did on an owner's task (FR-20 v2). The agent posts it to
     /// <c>tasks/&lt;id&gt;/action/</c>; it stays here, and is retried, until the backend stored or refused it.
     /// </summary>
-    public OutboxReply AppendTaskAction(long taskId, string action, string? note = null, long? stepId = null, bool? stepDone = null)
+    public OutboxReply AppendTaskAction(long taskId, string action, string? note = null, long? stepId = null, bool? stepDone = null,
+        long? undoOf = null)
     {
         var item = new OutboxReply(Guid.NewGuid().ToString("N"), (note ?? "").Trim(), DateTimeOffset.UtcNow,
-            OutboxReply.TaskActionKind, TaskId: taskId, Action: action, StepId: stepId, StepDone: stepId is null ? null : stepDone);
+            OutboxReply.TaskActionKind, TaskId: taskId, Action: action, StepId: stepId, StepDone: stepId is null ? null : stepDone,
+            UndoOf: undoOf);
         Add(item);
         return item;
     }
@@ -296,7 +301,29 @@ public sealed class MessageOutbox
     }
 
     /// <summary>Task actions still waiting to be posted, oldest first.</summary>
-    public IReadOnlyList<OutboxReply> PendingTaskActions() => [.. All().Where(i => i.IsTaskAction)];
+    public IReadOnlyList<OutboxReply> PendingTaskActions() => [.. All().Where(i => i.IsTaskAction && !i.Refused)];
+
+    /// <summary>v1.6 · undos the backend refused (409), for the widget to tell the member about, oldest first.</summary>
+    public IReadOnlyList<OutboxReply> RefusedTaskActions() => [.. All().Where(i => i.IsTaskAction && i.Refused)];
+
+    /// <summary>
+    /// v1.6 · the backend refused this undo: keep it, marked refused with the backend's sentence, so the widget can say
+    /// why ("This task is locked. Ask Ananya to reopen it."). It is never posted again.
+    /// </summary>
+    public void MarkTaskActionRefused(string id, string? error)
+    {
+        lock (_lock)
+        {
+            _folder.Use(dir =>
+            {
+                var path = Path.Combine(dir, FileName);
+                var file = Load(path);
+                file.Items = [.. file.Items.Select(i => i.Id == id ? i with { Refused = true, Error = error ?? "" } : i)];
+                Save(path, file);
+                return true;
+            }, false);
+        }
+    }
 
     /// <summary>
     /// Queue one of the member's own to-dos as it stands now, replacing any older state of it still waiting (ten ticks

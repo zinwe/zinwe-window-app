@@ -384,6 +384,8 @@ public partial class WidgetWindow : Window
             Views.Motion.Ring(MiniRing, false);
         }
 
+        // v1.6 HOME-01: Support on Home only (not on a pushed screen), left of Send feedback.
+        SupportButton.Visibility = Show(inApp && m.Tab == Tab.Home && !pushed);
         // Send feedback on every screen of the app; Chat options (its background) on Chat.
         FeedbackButton.Visibility = Show(inApp);
         var chatMenu = inApp && m.Tab == Tab.Chat && !pushed;
@@ -474,6 +476,8 @@ public partial class WidgetWindow : Window
     }
 
     private void OnFeedback(object sender, RoutedEventArgs e) => _model.OpenSheet(Sheet.Feedback);
+
+    private void OnSupport(object sender, RoutedEventArgs e) => _model.OpenSupport();
 
     // When the menu last closed: a press on ⋮ that closed it (the popup takes that press) must not open it again.
     private long _chatMenuClosedAt;
@@ -697,7 +701,7 @@ public partial class WidgetWindow : Window
         }
         var chat = m.PanelTab == "chat" ? string.Join("|", m.TaskChat(item).Select(l => l.Text + l.Sending + l.At.Ticks)) : "";
         var seen = System.Text.Json.JsonSerializer.Serialize(item.Task) + $"|{m.Now:yyyyMMddHHmm}|{m.OwnerFirst}|{m.PanelTab}|{m.PanelCard}|{m.PanelMenu}"
-            + $"|{m.TodoSharingOn}|{m.Offline}|{chat}|{m.TaskChatSummary(item)}|{item.Ctx.GroupName}|{m.MyName}";
+            + $"|{m.TodoSharingOn}|{m.Offline}|{chat}|{m.TaskChatSummary(item)}|{item.Ctx.GroupName}|{m.MyName}|{m.UndoLeft(item) > 0}";
         if (_detailShown is { } shown && shown.Id == item.Key && shown.Seen == seen && DetailLayer.Content is not null)
         {
             return;
@@ -716,6 +720,10 @@ public partial class WidgetWindow : Window
             return;
         }
         SnackText.Text = snack.Text;
+        // v1.6: a snack with a dot ("Done · Undo") is packed to the left; the others keep their words wide.
+        SnackDot.Visibility = Show(snack.Dot);
+        SnackTextColumn.Width = snack.Dot ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        SnackRestColumn.Width = snack.Dot ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
         SnackActions.Children.Clear();
         foreach (var (label, run) in snack.Actions)
         {

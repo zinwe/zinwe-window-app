@@ -153,23 +153,50 @@ public sealed partial class BackendClient
         string deviceToken, long taskId, string action, string? note = null, long? stepId = null, bool? stepDone = null,
         CancellationToken ct = default)
     {
-        var body = new TaskActionRequest(action, string.IsNullOrWhiteSpace(note) ? null : note.Trim(), stepId, stepId is null ? null : stepDone);
+        var result = await SendTaskActionAsync(deviceToken, taskId, action, note, stepId, stepDone, null, ct);
+        return (result.Outcome, result.Task);
+    }
+
+    /// <summary>
+    /// <see cref="PostTaskActionAsync"/> with v1.6's undo (<paramref name="undoOf"/> = the activity to undo) and, on a
+    /// refusal, what the backend said: a refused undo answers 409 {code, detail, task}
+    /// (<see cref="TaskActionResult.Refusal"/>, null for any other refusal or a body it can't read).
+    /// </summary>
+    public async Task<TaskActionResult> SendTaskActionAsync(
+        string deviceToken, long taskId, string action, string? note = null, long? stepId = null, bool? stepDone = null,
+        long? undoOf = null, CancellationToken ct = default)
+    {
+        var body = new TaskActionRequest(action, string.IsNullOrWhiteSpace(note) ? null : note.Trim(), stepId, stepId is null ? null : stepDone,
+            undoOf);
         using var response = await SendAsDeviceAsync(
             HttpMethod.Post, $"api/devices/tasks/{taskId.ToString(System.Globalization.CultureInfo.InvariantCulture)}/action/",
             deviceToken, JsonBody(body, BackendJsonContext.Default.TaskActionRequest), ct);
         var code = (int)response.StatusCode;
         if (code is >= 400 and < 500 and not 429)
         {
-            return (TaskActionOutcome.Refused, null);
+            return new(TaskActionOutcome.Refused, null, code == 409 ? await ReadUndoRefusalAsync(response, ct) : null);
         }
         response.EnsureSuccessStatusCode();
         try
         {
-            return (TaskActionOutcome.Done, await response.Content.ReadFromJsonAsync(BackendJsonContext.Default.DeviceTask, ct));
+            return new(TaskActionOutcome.Done, await response.Content.ReadFromJsonAsync(BackendJsonContext.Default.DeviceTask, ct));
         }
         catch (JsonException)
         {
-            return (TaskActionOutcome.Done, null); // stored; the shape is the next sync's business
+            return new(TaskActionOutcome.Done, null); // stored; the shape is the next sync's business
+        }
+    }
+
+    private static async Task<TaskActionRefusal?> ReadUndoRefusalAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        try
+        {
+            var refusal = await response.Content.ReadFromJsonAsync(BackendJsonContext.Default.TaskActionRefusal, ct);
+            return refusal is { Code.Length: > 0 } ? refusal with { Task = refusal.Task is { Id: not 0 } t ? t : null } : null;
+        }
+        catch (Exception e) when (e is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return null; // a 409 from something else: a plain refusal
         }
     }
 
@@ -628,3 +655,7 @@ public sealed partial class BackendClient
         }
     }
 }
+
+/// <summary>What became of a task action: the outcome, the task as the backend has it now (when it said), and for a
+/// refused undo (v1.6) the backend's code and sentence.</summary>
+public sealed record TaskActionResult(TaskActionOutcome Outcome, DeviceTask? Task, TaskActionRefusal? Refusal = null);

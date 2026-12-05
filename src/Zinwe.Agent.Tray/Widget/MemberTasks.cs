@@ -114,7 +114,7 @@ public sealed record TaskSection(string Name, string Sub, bool Late, IReadOnlyLi
 public sealed record QuickAction(string Label, bool Primary, string Aria);
 
 /// <summary>
-/// The Tasks rules, pure so they're unit-tested: four plain lanes, one-tap Done (final: no Undo, Add a note instead), the four
+/// The Tasks rules, pure so they're unit-tested: four plain lanes, one-tap Done (Undo for 5 minutes, then Add a note), the four
 /// views with their dated headings, due words worked out from the clock, and which task Home puts in focus.
 /// </summary>
 public static class TaskBoard
@@ -278,20 +278,19 @@ public static class TaskBoard
         DoneAt = at ?? t.DoneAt,
     };
 
-    // Done is final (owner rule): a tick is never undone, own to-dos included, because done work is in the day's
-    // reports. Something changed later? The member adds a note to the task instead (see TickAction).
+    // v1.6 (TASK-03, D1): done is no longer final. For 5 minutes after it the member can undo it (own to-dos
+    // included; the server checks the window for owner tasks); after that it is locked and the member adds a note,
+    // or asks the owner to reopen it.
 
     /// <summary>
     /// What a tap on a task's round tick does: an open task is marked done; a ticked one (just now, waiting for the OK,
-    /// or done) opens Add a note instead of reopening it; a cancelled task does nothing.
+    /// or done) is undone while <paramref name="undoOpen"/> (its 5-minute window), else opens Add a note; a cancelled
+    /// task does nothing.
     /// </summary>
-    public static TickAction TickActionOf(MemberTask t, IReadOnlySet<int>? holding = null) =>
+    public static TickAction TickActionOf(MemberTask t, IReadOnlySet<int>? holding = null, bool undoOpen = false) =>
         t.Status == MemberTaskStatus.Cancelled ? TickAction.None
-        : Ticked(t) || (holding?.Contains(t.Id) ?? false) ? TickAction.AddNote
+        : Ticked(t) || (holding?.Contains(t.Id) ?? false) ? undoOpen ? TickAction.Undo : TickAction.AddNote
         : TickAction.MarkDone;
-
-    /// <summary>The line on a done task's details card, under Add a note.</summary>
-    public const string DoneStaysDone = "Done tasks stay done: they’re part of your day’s work and the reports.";
 
     /// <summary>Ticking a step of a task not started yet starts it.</summary>
     public static MemberTask ToggleStep(MemberTask t, int index)
@@ -512,7 +511,7 @@ public static class TaskBoard
         TaskView.Today => ("Nothing due today", "Press + to add one, or look at Upcoming."),
         TaskView.Upcoming => ("Nothing coming up", "Tasks for tomorrow and later show here."),
         TaskView.All => ("No open tasks", "Everything is done."),
-        _ => ("Nothing done yet", "Ticked tasks show here."),
+        _ => ("Nothing done yet", "Tasks you finish show up here."), // the WinTasks board (as TasksView)
     };
 
     /// <summary>All's label: "All", or the picked day ("5 Nov").</summary>
@@ -699,8 +698,8 @@ public sealed record TaskFilter(DateOnly? Day = null, TaskStatusKey? Status = nu
     public IReadOnlyDictionary<int, TaskStatusKey>? HeldWas { get; init; }
 }
 
-/// <summary>What a tap on a task's tick does (done is final: never back to open).</summary>
-public enum TickAction { None, MarkDone, AddNote }
+/// <summary>What a tap on a task's tick does (v1.6: Undo inside the 5-minute window, then never back to open).</summary>
+public enum TickAction { None, MarkDone, AddNote, Undo }
 
 /// <summary>What a line of a task's ⋯ menu does (the same actions as its details card).</summary>
 public enum RowMenuAction { MarkDone, OpenDetails, Edit, Tomorrow, Delete, Ask, AddNote, Cant }
