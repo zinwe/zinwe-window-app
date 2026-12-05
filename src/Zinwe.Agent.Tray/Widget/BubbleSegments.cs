@@ -2,7 +2,10 @@ using Zinwe.Agent.Core.Chat;
 
 namespace Zinwe.Agent.Tray.Widget;
 
-/// <summary>What a piece of a chat bubble is: plain words, an "@Name", or a link, email address or phone number.</summary>
+/// <summary>
+/// What a piece of a chat bubble is: plain words, an "@Name", a link, email address or phone number, and (v1.7, CHAT-03,
+/// <see cref="SmartBubbles"/>) a sign-in code or a street address.
+/// </summary>
 public enum BubbleSegKind
 {
     Text,
@@ -10,25 +13,34 @@ public enum BubbleSegKind
     Url,
     Email,
     Phone,
+    Otp,
+    Address,
 }
 
 /// <summary>
 /// One piece of a chat bubble's text. <paramref name="Target"/>: what opening it does (a link or <c>mailto:</c>), the
-/// digits of a phone number, or the name an "@Name" points at; empty for plain words.
+/// digits of a phone number or sign-in code, or the name an "@Name" points at; empty for plain words.
+/// <paramref name="Chipped"/> (v1.7, CHAT-03, DECISIONS L44): a chip or box under the words carries this token's Copy, so
+/// the words show it in the link colour without the small inline Copy button.
 /// </summary>
-public sealed record BubbleSeg(BubbleSegKind Kind, string Text, string Target = "")
+public sealed record BubbleSeg(BubbleSegKind Kind, string Text, string Target = "", bool Chipped = false)
 {
-    /// <summary>A link, an email address or a phone number: drawn as a link, with its own Copy button (CHAT-01).</summary>
-    public bool IsToken => Kind is BubbleSegKind.Url or BubbleSegKind.Email or BubbleSegKind.Phone;
+    /// <summary>A link, email address, phone number, sign-in code or address: drawn in the link colour, with a Copy (CHAT-01).</summary>
+    public bool IsToken => Kind is BubbleSegKind.Url or BubbleSegKind.Email or BubbleSegKind.Phone or BubbleSegKind.Otp or BubbleSegKind.Address;
 
-    /// <summary>What the Copy button next to a token puts on the clipboard: the link or address as written, a phone's digits.</summary>
-    public string CopyValue => Kind == BubbleSegKind.Phone ? Target : Text;
+    /// <summary>
+    /// What the Copy button next to a token puts on the clipboard: the link, email or street address as written, the
+    /// digits of a phone number or a sign-in code.
+    /// </summary>
+    public string CopyValue => Kind is BubbleSegKind.Phone or BubbleSegKind.Otp ? Target : Text;
 
     /// <summary>The words of the Copy button's tooltip and Narrator name.</summary>
     public string CopyLabel => Kind switch
     {
         BubbleSegKind.Url => "Copy link",
         BubbleSegKind.Email => "Copy email address",
+        BubbleSegKind.Otp => "Copy code",
+        BubbleSegKind.Address => "Copy address",
         _ => "Copy number",
     };
 }

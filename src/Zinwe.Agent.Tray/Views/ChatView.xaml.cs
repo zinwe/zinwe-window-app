@@ -32,6 +32,8 @@ public partial class ChatView : UserControl
     private int _unseen;
     private readonly Dictionary<string, FrameworkElement> _rows = [];
     private readonly HashSet<string> _known = [];
+    private int _pages; // "Show earlier messages" presses
+    private double? _keepFromBottom; // where the reader was, kept while earlier rows come in above
 
     public ChatView()
     {
@@ -102,20 +104,30 @@ public partial class ChatView : UserControl
         RenderLists(m);
         var signature = m.FilesSignature + "|" + string.Join("|", rows.Select(r => r.Key + "@" + r.Meta + "@" + r.File + r.Batch?.Count + r.Upload?.Refused + "@" + r.Task?.Status + r.Task?.IsNew
             + string.Concat(r.Task?.Steps.Select(s => s.Done ? "1" : "0") ?? []) + r.Task?.Notes.Count + "@" + r.Task?.Activity.Count + r.Task?.Queued))
-            + "#" + m.OpenCard + "#" + m.OpenLog + "#" + m.Now.ToLocalTime().Date.ToString("yyyyMMdd") + "#" + m.OwnerName;
+            + "#" + m.OpenCard + "#" + m.OpenLog + "#" + m.Now.ToLocalTime().Date.ToString("yyyyMMdd") + "#" + m.OwnerName
+            + "#" + m.PreviewsVersion + "#" + _pages;
         if (signature == _signature)
         {
             return;
         }
-        var grew = rows.Count > _rows.Count;
         _signature = signature;
         RenderRows(m, rows);
         EmptyState.Text = $"No messages yet. {m.OwnerFirstStart}’s messages show up here, and you can write to them below.";
         EmptyState.Visibility = rows.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (grew && _atBottom || _rows.Count == rows.Count && _atBottom)
+        if (_keepFromBottom is { } keep)
+        {
+            // Earlier rows came in above: the row the reader was on stays where it was.
+            Dispatcher.BeginInvoke(() =>
+            {
+                Scroller.UpdateLayout();
+                Scroller.ScrollToVerticalOffset(Math.Max(0, Scroller.ExtentHeight - keep));
+            }, DispatcherPriority.Background);
+        }
+        else if (_atBottom)
         {
             Dispatcher.BeginInvoke(() => Scroller.ScrollToEnd(), DispatcherPriority.Background);
         }
+        _keepFromBottom = null;
         RenderJump();
     }
 
@@ -337,13 +349,39 @@ public partial class ChatView : UserControl
 
     private void OnEmojiButton(object sender, RoutedEventArgs e) => Model?.ToggleEmoji();
 
+    /// <summary>The first row drawn (rows before it wait behind "Show earlier messages"): tests.</summary>
+    internal int DrawnFrom { get; private set; }
+
+    /// <summary>"Show earlier messages": one more window of older rows, the reader's place kept.</summary>
+    internal void ShowEarlier()
+    {
+        _keepFromBottom = Scroller.ExtentHeight - Scroller.VerticalOffset;
+        _atBottom = false;
+        _pages++;
+        Render();
+    }
+
     private void RenderRows(TrayModel m, IReadOnlyList<ThreadRow> rows)
     {
         Log.Children.Clear();
         _rows.Clear();
         var ownerInitials = Avatars.Initials(m.Status?.OwnerName);
+        // v1.7 (L31): a long thread draws its newest rows; "Show earlier messages" adds the ones before. Rows not drawn are
+        // still "known", so they never arrive later as new messages.
+        var from = ThreadWindow.Start(rows.Count, _pages);
+        DrawnFrom = from;
+        if (from > 0)
+        {
+            var more = TeamThreadView.EarlierButton(ShowEarlier);
+            more.Margin = new Thickness(0, 0, 0, 12);
+            Log.Children.Add(more);
+        }
+        for (var i = 0; i < from; i++)
+        {
+            _known.Add(rows[i].Key);
+        }
 
-        foreach (var row in rows)
+        foreach (var row in rows.Skip(from))
         {
             FrameworkElement el = row.Kind switch
             {
@@ -556,7 +594,8 @@ public partial class ChatView : UserControl
         if (row.Text.Length > 0 || (row.File is null && row.Upload is null))
         {
             // v1.6 (CHAT-01): selectable words; links, emails and numbers keep opening / copying, each with a Copy button.
-            var text = BubbleText.Build(row.Text);
+            // v1.7 (CHAT-03): their chips, the sign-in code box, the code block and the link card under the words.
+            var text = SmartBubble.Build(row.Text, preview: m.PreviewFor);
             if (row.File is not null || row.Upload is not null)
             {
                 text.Margin = new Thickness(0, 8, 0, 0);
@@ -610,6 +649,15 @@ public partial class ChatView : UserControl
     {
         if (!_rows.TryGetValue(key, out var el))
         {
+            // v1.7: the quoted message sits before the drawn rows: draw back to it, then jump.
+            if (Model is { } m && m.Thread.Select((r, i) => (r, i)).FirstOrDefault(x => x.r.Key == key) is { r: not null } hit
+                && ThreadWindow.PagesFor(m.Thread.Count, hit.i) is var need && need > _pages)
+            {
+                _pages = need;
+                _atBottom = false;
+                Render();
+                Dispatcher.BeginInvoke(() => JumpTo(key), DispatcherPriority.Background);
+            }
             return;
         }
         el.BringIntoView();
@@ -634,6 +682,7 @@ public partial class ChatView : UserControl
     /// <summary>The thread was opened (from the list, a notice, or the Chat tab): it shows the latest lines.</summary>
     public void ShowLatest()
     {
+        _pages = 0; // the newest rows again
         _atBottom = true;
         _unseen = 0;
         RenderJump();

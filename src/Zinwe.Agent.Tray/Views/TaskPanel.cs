@@ -627,13 +627,25 @@ internal static class TaskPanel
             empty.TextAlignment = TextAlignment.Center;
             body.Children.Add(empty);
         }
-        foreach (var l in lines)
+        // v1.7 (L31): a long task chat draws its newest lines; "Show earlier messages" adds the ones before.
+        var key = EarlierKey(it);
+        var from = ThreadWindow.Start(lines.Count, m.EarlierPages(key));
+        if (from > 0)
         {
-            body.Children.Add(Bubble(l));
+            var more = TeamThreadView.EarlierButton(() => m.ShowEarlier(key));
+            more.Margin = new Thickness(0, 12, 0, 0);
+            body.Children.Add(more);
+        }
+        foreach (var l in lines.Skip(from))
+        {
+            body.Children.Add(Bubble(l, m));
         }
     }
 
-    private static FrameworkElement Bubble(TaskChatLine l)
+    /// <summary>The key a task's chat keeps its "Show earlier messages" presses under.</summary>
+    internal static string EarlierKey(TaskItem it) => "task:" + it.Key;
+
+    private static FrameworkElement Bubble(TaskChatLine l, TrayModel m)
     {
         var row = new Grid { Margin = new Thickness(0, 12, 0, 0) };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -643,7 +655,8 @@ internal static class TaskPanel
         face.VerticalAlignment = VerticalAlignment.Bottom;
         var texts = new StackPanel();
         texts.Children.Add(Ui.Text(l.Who + " · " + (l.Sending ? "Sending…" : TeamTaskEngine.Clock(l.At)), 11.5, fg: "Z.Muted"));
-        var words = BubbleText.Build(l.Text, lineHeight: Math.Round(13.5 * 1.45)); // v1.6 (CHAT-01): selectable, links work, right-click Copy
+        // v1.6 (CHAT-01): selectable, links work, right-click Copy; v1.7 (CHAT-03): chips, code and link cards under the words.
+        var words = SmartBubble.Build(l.Text, lineHeight: Math.Round(13.5 * 1.45), preview: m.PreviewFor);
         words.Margin = new Thickness(0, 3, 0, 0);
         texts.Children.Add(words);
         var bubble = new Border

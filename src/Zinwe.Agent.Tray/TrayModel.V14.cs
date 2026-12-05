@@ -1187,6 +1187,7 @@ public sealed partial class TrayModel
         bool inApp = false, ITaskSource? local = null)
     {
         _previewApp = inApp;
+        NoPreviewPipe(); // v1.7: link previews come from a test's own pipe, never the real service
         if (local is not null)
         {
             Tasks = local; // the member's own to-dos from a test folder, not this PC's

@@ -274,6 +274,8 @@ public sealed class TeamThreadView : UserControl
     private int _lastCount = -1;
     private string? _lastKey;
     private long? _editingId;
+    private int _pages; // v1.7 (L31): "Show earlier messages" presses in this thread
+    private double? _keepFromBottom; // where the reader was, kept while earlier lines come in above
 
     // v1.4.1 · the "@" list over the composer: the group's people filtered by what follows the "@".
     private readonly Border _mentionBox = new() { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1), Margin = new Thickness(0, 0, 0, 8),
@@ -353,7 +355,11 @@ public sealed class TeamThreadView : UserControl
             }
             _editingId = m.TeamEditing?.Id;
         }
-        var sig = m.ChatOpen + "|" + m.FilesSignature + "|" + string.Join("#", lines)
+        if (m.ChatOpen != _lastKey)
+        {
+            _pages = 0; // another thread: its newest lines first
+        }
+        var sig = m.ChatOpen + "|" + m.FilesSignature + $"|{m.PreviewsVersion}|{_pages}|" + string.Join("#", lines)
             + $"|{m.TeamReplyTo?.Id}|{m.TeamEditing?.Id}|{m.DeleteAsk?.Id}|{canPost}|{m.Report}|{m.Now:yyyyMMddHHmm}|{m.ChatPattern}|"
             + string.Join(",", m.MentionNames) + "|"
             + string.Join(",", lines.Where(l => l.Message.TaskId is not null).Select(l => l.Message.TaskId is { } id && m.ItemByRemote(id) is { } i
@@ -377,9 +383,30 @@ public sealed class TeamThreadView : UserControl
                     Dispatcher.BeginInvoke(_scroll.ScrollToEnd, DispatcherPriority.Loaded);
                 }
             }
+            else if (_keepFromBottom is { } keep)
+            {
+                // Earlier lines came in above: the line the reader was on stays where it was.
+                Dispatcher.BeginInvoke(() =>
+                {
+                    _scroll.UpdateLayout();
+                    _scroll.ScrollToVerticalOffset(Math.Max(0, _scroll.ExtentHeight - keep));
+                }, DispatcherPriority.Loaded);
+            }
+            _keepFromBottom = null;
             _lastCount = lines.Count;
             _lastKey = m.ChatOpen;
         }
+    }
+
+    /// <summary>The lines drawn now (after "Show earlier messages" presses): tests.</summary>
+    internal int DrawnFrom { get; private set; }
+
+    /// <summary>"Show earlier messages": one more window of older lines, the reader's place kept.</summary>
+    internal void ShowEarlier()
+    {
+        _keepFromBottom = _scroll.ExtentHeight - _scroll.VerticalOffset;
+        _pages++;
+        Render();
     }
 
     private void BuildLines(TrayModel m, IReadOnlyList<TeamLine> lines)
@@ -399,7 +426,14 @@ public sealed class TeamThreadView : UserControl
         var names = m.MentionNames;
         var lastSeen = lines.Select((l, i) => (l, i)).LastOrDefault(x => x.l.Mine && !x.l.Sending).i;
         var lastMine = lines.Select((l, i) => (l, i)).LastOrDefault(x => x.l.Mine).i;
-        for (var i = 0; i < lines.Count; i++)
+        // v1.7 (L31): a long thread draws its newest lines; "Show earlier messages" adds the ones before.
+        var from = ThreadWindow.Start(lines.Count, _pages);
+        DrawnFrom = from;
+        if (from > 0)
+        {
+            _lines.Children.Add(EarlierButton(ShowEarlier));
+        }
+        for (var i = from; i < lines.Count; i++)
         {
             var l = lines[i];
             var day = DateOnly.FromDateTime(l.Message.At.ToLocalTime().DateTime);
@@ -439,6 +473,15 @@ public sealed class TeamThreadView : UserControl
             var lastOfRun = next is null || next.Mine != l.Mine || next.Who != l.Who || next.Message.TaskId is not null || next.Message.System;
             _lines.Children.Add(Bubble(m, l, group && firstOfRun && !l.Mine, lastOfRun, l.Mine && i == lastMine && i == lastSeen, group, names));
         }
+    }
+
+    /// <summary>"Show earlier messages", centred over the first drawn line (admin, team and task chats).</summary>
+    internal static FrameworkElement EarlierButton(Action show)
+    {
+        var b = Ui.Button(ThreadWindow.ShowEarlier, "Z.TextAction", show, ThreadWindow.ShowEarlier);
+        b.HorizontalAlignment = HorizontalAlignment.Center;
+        b.Margin = new Thickness(0, 4, 0, 8);
+        return b;
     }
 
     private static FrameworkElement DateLine(DateOnly day, DateTimeOffset now)
@@ -503,6 +546,7 @@ public sealed class TeamThreadView : UserControl
             inner.Children.Add(quote);
         }
         // v1.6 (CHAT-01): the words are selectable (BubbleText); the right-click on them is Copy, then the line's menu.
+        // v1.7 (CHAT-03): codes, addresses, numbers, emails, code blocks and link cards get their chips and boxes (SmartBubble).
         var menuable = !l.Sending && !msg.Deleted && msg.Id > 0;
         Func<BubbleText, IReadOnlyList<MenuEntry>>? lineMenu = menuable ? box => LineMenu(m, l, box) : null;
         FrameworkElement? body;
@@ -518,7 +562,7 @@ public sealed class TeamThreadView : UserControl
             var grid = FileCard.BatchGrid(m, batch, l.Mine ? null : l.Who, l.Mine);
             grid.Margin = new Thickness(0, showName ? 4 : 0, 0, 0);
             inner.Children.Add(grid);
-            body = batch[^1].Caption is { Length: > 0 } caption ? BubbleText.Build(caption, names, 13.5, lineMenu) : null;
+            body = batch[^1].Caption is { Length: > 0 } caption ? SmartBubble.Build(caption, names, 13.5, lineMenu, preview: m.PreviewFor) : null;
         }
         else if (msg.File is { } file)
         {
@@ -526,16 +570,16 @@ public sealed class TeamThreadView : UserControl
             var card = FileCard.Line(m, file, l.Mine ? null : l.Who, l.Mine);
             card.Margin = new Thickness(0, showName ? 4 : 0, 0, 0);
             inner.Children.Add(card);
-            body = file.Caption is { Length: > 0 } fileCaption ? BubbleText.Build(fileCaption, names, 13.5, lineMenu) : null;
+            body = file.Caption is { Length: > 0 } fileCaption ? SmartBubble.Build(fileCaption, names, 13.5, lineMenu, preview: m.PreviewFor) : null;
         }
         else if (l.Upload is { } upload)
         {
             inner.Children.Add(FileCard.Pending(m, upload));
-            body = upload.Body.Length > 0 ? BubbleText.Build(upload.Body, names, 13.5, lineMenu) : null;
+            body = upload.Body.Length > 0 ? SmartBubble.Build(upload.Body, names, 13.5, lineMenu, preview: m.PreviewFor) : null;
         }
         else
         {
-            body = BubbleText.Build(msg.Body, names, 13.5, lineMenu);
+            body = SmartBubble.Build(msg.Body, names, 13.5, lineMenu, preview: m.PreviewFor); // v1.7 (CHAT-03): smart parts under the words
         }
         if (body is not null)
         {

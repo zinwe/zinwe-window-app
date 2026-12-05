@@ -154,22 +154,44 @@ public static partial class ChatLinks
         }
     }
 
-    private static void Open(string target)
+    private static void Open(string target) => OpenOutside(target);
+
+    /// <summary>Tests: what would have been opened (nothing is started while it is set).</summary>
+    internal static Action<string>? OpenedForTests { get; set; }
+
+    /// <summary>
+    /// Only web links (http, https) and email (mailto:) open, in the default browser or mail app: never a file path or another
+    /// scheme typed into a chat. True when it was handed to Windows.
+    /// </summary>
+    internal static bool CanOpen(string? target) =>
+        target is { Length: > 0 }
+        && (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+        && Uri.TryCreate(target, UriKind.Absolute, out var uri)
+        && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeMailto);
+
+    /// <summary>Opens <paramref name="target"/> outside the app when <see cref="CanOpen"/> allows it. False when it didn't.</summary>
+    internal static bool OpenOutside(string target)
     {
-        // Only web links and email: never a file path or another scheme typed into a chat.
-        if (!target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
-            && !target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-            && !target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+        if (!CanOpen(target))
         {
-            return;
+            return false;
+        }
+        if (OpenedForTests is { } seen)
+        {
+            seen(target);
+            return true;
         }
         try
         {
             Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            return true;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
             // No browser / mail app registered: the right-click Copy still works.
+            return false;
         }
     }
 }

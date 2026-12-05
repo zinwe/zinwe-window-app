@@ -84,6 +84,18 @@ internal sealed class BubbleText : Border
         return new BubbleText(body, BubbleSegments.Segments(body, names), size, height, lineMenu);
     }
 
+    /// <summary>
+    /// v1.7 (CHAT-03) · the words of a smart bubble (<see cref="SmartBubbles.Of"/>): its pieces as classified (a code block
+    /// taken out, sign-in codes and addresses marked, the tokens a chip carries without their inline Copy); Copy with no
+    /// selection still takes the whole message as sent.
+    /// </summary>
+    public static BubbleText Build(SmartParts parts, double size = 13.5, Func<BubbleText, IReadOnlyList<MenuEntry>>? lineMenu = null,
+        double? lineHeight = null)
+    {
+        var height = lineHeight ?? (size == 13.5 ? 19 : Math.Round(size * 1.45));
+        return new BubbleText(parts.Body, parts.Segs, size, height, lineMenu);
+    }
+
     /// <summary>What Copy takes: the selected words, else the whole message.</summary>
     public string CopyText => Box is { } box && !box.Selection.IsEmpty ? PlainText(box.Selection.Start, box.Selection.End) : Body;
 
@@ -206,7 +218,10 @@ internal sealed class BubbleText : Border
 
     // ---- The pieces ------------------------------------------------------------------------------------------------
 
-    /// <summary>The inlines of <paramref name="segs"/>: words, bold "@Name"s, links each with its Copy button.</summary>
+    /// <summary>
+    /// The inlines of <paramref name="segs"/>: words, bold "@Name"s, links each with its Copy button (v1.7: none when a chip
+    /// under the bubble carries it), and sign-in codes and addresses in the link colour.
+    /// </summary>
     private static void Fill(InlineCollection inlines, IReadOnlyList<BubbleSeg> segs)
     {
         foreach (var s in segs)
@@ -222,6 +237,16 @@ internal sealed class BubbleText : Border
                     mention.SetResourceReference(TextElement.ForegroundProperty, "Z.OrangeInk");
                     inlines.Add(mention);
                     break;
+                case BubbleSegKind.Otp or BubbleSegKind.Address:
+                    var marked = new Span { FontWeight = FontWeights.Medium };
+                    AddText(marked.Inlines, s.Text);
+                    marked.SetResourceReference(TextElement.ForegroundProperty, "Z.Link");
+                    inlines.Add(marked);
+                    if (!s.Chipped)
+                    {
+                        inlines.Add(new InlineUIContainer(new CopyChip(s)) { BaselineAlignment = BaselineAlignment.Center });
+                    }
+                    break;
                 default:
                     var token = new ChatLinkToken(s.Kind switch
                     {
@@ -229,8 +254,16 @@ internal sealed class BubbleText : Border
                         BubbleSegKind.Email => ChatLinkKind.Email,
                         _ => ChatLinkKind.Phone,
                     }, s.Text, s.Target);
-                    inlines.Add(ChatLinks.LinkFor(token));
-                    inlines.Add(new InlineUIContainer(new CopyChip(s)) { BaselineAlignment = BaselineAlignment.Center });
+                    var link = ChatLinks.LinkFor(token);
+                    inlines.Add(link);
+                    if (s.Chipped)
+                    {
+                        link.TextDecorations = null; // v1.7 board (chatSmart): a token with its chip below has no underline
+                    }
+                    else
+                    {
+                        inlines.Add(new InlineUIContainer(new CopyChip(s)) { BaselineAlignment = BaselineAlignment.Center });
+                    }
                     break;
             }
         }

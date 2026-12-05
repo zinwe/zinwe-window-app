@@ -699,7 +699,10 @@ public partial class WidgetWindow : Window
             _detailShown = null;
             return;
         }
-        var chat = m.PanelTab == "chat" ? string.Join("|", m.TaskChat(item).Select(l => l.Text + l.Sending + l.At.Ticks)) : "";
+        var chat = m.PanelTab == "chat"
+            ? string.Join("|", m.TaskChat(item).Select(l => l.Text + l.Sending + l.At.Ticks))
+                + $"|{m.PreviewsVersion}|{m.EarlierPages(Views.TaskPanel.EarlierKey(item))}" // v1.7: link cards, earlier lines
+            : "";
         var seen = System.Text.Json.JsonSerializer.Serialize(item.Task) + $"|{m.Now:yyyyMMddHHmm}|{m.OwnerFirst}|{m.PanelTab}|{m.PanelCard}|{m.PanelMenu}"
             + $"|{m.TodoSharingOn}|{m.Offline}|{chat}|{m.TaskChatSummary(item)}|{item.Ctx.GroupName}|{m.MyName}|{m.UndoLeft(item) > 0}";
         if (_detailShown is { } shown && shown.Id == item.Key && shown.Seen == seen && DetailLayer.Content is not null)
