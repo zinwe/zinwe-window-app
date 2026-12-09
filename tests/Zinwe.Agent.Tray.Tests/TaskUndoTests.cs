@@ -55,6 +55,10 @@ public sealed class TaskUndoTests : IDisposable
         People: [new(Me, "Priya Nair", status == "review" ? "done" : "progress")], Me: new(MemberId: Me),
         CreatedAt: Wall0.AddDays(-1), Rev: rev, MyUndo: undo, Activity: activity ?? []);
 
+    // A team task: this member and Emily. `mine` = this member's state, the task's status as the server has it.
+    private static DeviceTask Team(long id, string status = "progress", string mine = "progress", DeviceTaskUndo? undo = null) =>
+        Task(id, status, undo: undo) with { People = [new(Me, "Priya Nair", mine), new(8, "Emily Carter", "progress")] };
+
     // ---- The windows ------------------------------------------------------------------------------------------
 
     [Fact]
@@ -136,6 +140,45 @@ public sealed class TaskUndoTests : IDisposable
     }
 
     [Fact]
+    public void A_part_finished_while_the_team_still_works_may_be_undone_for_5_minutes_L29()
+    {
+        // DECISIONS L29: the member finished only their part ("finished"), the task is not in review yet: "Undo m:ss".
+        var w = Windows();
+        w.Snapshot(_wall);
+        Assert.Equal(200, w.LeftOwner(Team(41, mine: "done", undo: new(77, "finished", null, 200)), doneOnServer: true));
+        Assert.Equal(200, w.LeftOwner(Team(41, "help", mine: "done", undo: new(77, "finished", null, 200)), doneOnServer: true));
+        // Not once the owner closed it, and never a "done" while the task is still at work.
+        Assert.Equal(0, w.LeftOwner(Team(41, "approved", mine: "done", undo: new(77, "finished", null, 200)), doneOnServer: true));
+        Assert.Equal(0, w.LeftOwner(Team(41, "cancelled", mine: "done", undo: new(77, "finished", null, 200)), doneOnServer: true));
+        Assert.Equal(0, w.LeftOwner(Team(41, mine: "done", undo: new(77, "done", null, 200)), doneOnServer: true));
+
+        // Finished here, not on the server yet: the PC's own window, 5 minutes on the monotonic clock.
+        w.Done(42, "q1", Team(42), part: true);
+        Assert.Equal(300, w.LeftOwner(Team(42, mine: "done"), doneOnServer: false));
+        _mono += TimeSpan.FromSeconds(4 * 60 + 59);
+        Assert.Equal(1, w.LeftOwner(Team(42, mine: "done"), doneOnServer: false));
+        _mono += TimeSpan.FromSeconds(2);
+        Assert.Equal(0, w.LeftOwner(Team(42, mine: "done"), doneOnServer: false));
+    }
+
+    [Fact]
+    public void A_part_finished_here_then_settled_by_a_teammate_has_no_local_undo_either()
+    {
+        var w = Windows();
+        w.Done(41, "q1", Team(41), part: true);
+        // Emily's done moved it to review before this PC's finish reached the server: the server would refuse it.
+        Assert.Equal(0, w.LeftOwner(Team(41, "review", mine: "done"), doneOnServer: false));
+        // A whole-task done made here never shows while the task is still at work.
+        w.Done(43, "q2", Team(43));
+        Assert.Equal(0, w.LeftOwner(Team(43, mine: "done"), doneOnServer: false));
+        Assert.True(UndoWindows.Fits("progress", part: true));
+        Assert.True(UndoWindows.Fits("sent", part: true));
+        Assert.False(UndoWindows.Fits("review", part: true));
+        Assert.True(UndoWindows.Fits("review", part: false));
+        Assert.False(UndoWindows.Fits("progress", part: false));
+    }
+
+    [Fact]
     public void An_own_to_do_counts_from_its_done_time()
     {
         var w = Windows();
@@ -175,6 +218,15 @@ public sealed class TaskUndoTests : IDisposable
         Assert.Equal("progress", after.Status);
         Assert.Equal("progress", Assert.Single(after.People!).State);
         Assert.Equal(TaskBucket.Needs, TeamTaskEngine.Bucket(after, new TaskContext(Me, "Ananya", "Ananya", Wall0)));
+    }
+
+    [Fact]
+    public void Without_the_before_copy_an_undone_part_opens_the_members_part_again()
+    {
+        OwnerTasks.MeId = Me;
+        var after = OwnerTasks.Apply(Team(41, mine: "done"), Undo(41, Wall0));
+        Assert.Equal("progress", after.Status);
+        Assert.Equal(["progress", "progress"], after.People!.Select(p => p.State));
     }
 
     [Fact]
@@ -405,7 +457,7 @@ public sealed class TaskUndoTests : IDisposable
     }
 
     [Fact]
-    public void Done_on_a_card_gives_undo_only_when_it_moves_the_task_to_waiting_for_the_ok()
+    public void Done_on_a_card_gives_undo_for_the_whole_task_and_for_the_members_part_L29()
     {
         OnSta(model =>
         {
@@ -416,17 +468,85 @@ public sealed class TaskUndoTests : IDisposable
             Assert.Equal(300, model.UndoLeft(Key));
 
             // A team task where a teammate still works: only this member's part is done, the task stays in progress.
-            // No "Done · Undo" (its Undo would only say "locked"): the old words.
-            var team = Task(43, "progress") with
-            {
-                People = [new(Me, "Priya Nair", "progress"), new(8, "Emily Carter", "progress")],
-            };
-            Seed(model, team);
+            // DECISIONS L29: that part may be undone too ("Done · Undo", then "Undo m:ss").
+            Seed(model, Team(43));
             model.DoneTask(OwnerTasks.ToMemberTask(model.Item(-43)!.Task, "Ananya", _wall));
+            Assert.Equal("Done", model.Snack!.Text);
+            Assert.True(model.Snack.Dot);
+            Assert.Equal("progress", model.Item(-43)!.Task.Status);
+            Assert.Equal(300, model.UndoLeft(-43));
+            Assert.Equal(TaskActions.Done, Outbox().PendingTaskActions().Last(a => a.TaskId == 43).Action);
+
+            // A backend without undo keeps the old words for a part.
+            Seed(model, Team(44) with { Rev = null });
+            model.DoneTask(OwnerTasks.ToMemberTask(model.Item(-44)!.Task, "Ananya", _wall));
             Assert.NotEqual("Done", model.Snack!.Text);
             Assert.False(model.Snack.Dot);
+            Assert.Equal(0, model.UndoLeft(-44));
+        });
+    }
+
+    [Fact]
+    public void Finishing_my_part_then_undo_before_it_is_sent_takes_it_back_L29()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Team(43));
+            model.RunTaskAct(model.Item(-43)!, "finish");
+            var snack = model.Snack!;
+            Assert.Equal("Done", snack.Text);
+            Assert.Equal("Undo", Assert.Single(snack.Actions).Label);
+            Assert.Equal("done", model.Item(-43)!.Task.People!.First(p => p.MemberId == Me).State);
+            Assert.Equal(300, model.UndoLeft(-43));
+
+            snack.Actions[0].Run();
+            Assert.Empty(Outbox().PendingTaskActions()); // never left this PC
+            Assert.Equal("progress", model.Item(-43)!.Task.People!.First(p => p.MemberId == Me).State);
             Assert.Equal(0, model.UndoLeft(-43));
-            Assert.Equal(TaskActions.Done, Outbox().PendingTaskActions().Last(a => a.TaskId == 43).Action);
+        });
+    }
+
+    [Fact]
+    public void A_part_already_sent_queues_undo_with_the_servers_finished_id_and_locks_once_a_teammate_settles_L29()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Team(43));
+            model.RunTaskAct(model.Item(-43)!, "finish");
+            var sent = Assert.Single(Outbox().PendingTaskActions());
+            Assert.True(Outbox().TryRemove(sent.Id)); // the service posted it
+            Seed(model, Team(43, mine: "done", undo: new(77, "finished", null, 290)));
+            Assert.True(model.UndoLeft(-43) > 0);
+
+            model.UndoDone(-43);
+            var undo = Assert.Single(Outbox().PendingTaskActions());
+            Assert.Equal((TaskActions.Undo, 43L, 77L), (undo.Action, undo.TaskId!.Value, undo.UndoOf!.Value));
+            Assert.Equal("progress", model.Item(-43)!.Task.People!.First(p => p.MemberId == Me).State); // at once
+
+            // Another part, settled by Emily's done before the member pressed Undo: no Undo the server would refuse.
+            Seed(model, Team(45));
+            model.RunTaskAct(model.Item(-45)!, "finish");
+            var part = Outbox().PendingTaskActions().Single(a => a.TaskId == 45);
+            Assert.True(Outbox().TryRemove(part.Id));
+            Seed(model, Team(45, "review", mine: "done", undo: new(78, "finished", null, 280)));
+            Assert.Equal(0, model.UndoLeft(-45));
+        });
+    }
+
+    [Fact]
+    public void A_part_taken_back_that_the_service_had_already_posted_is_undone_on_its_own_L29()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Team(43));
+            model.RunTaskAct(model.Item(-43)!, "finish");
+            model.UndoDone(-43);
+            Assert.Empty(Outbox().PendingTaskActions());
+
+            Seed(model, Team(43, mine: "done", undo: new(77, "finished", null, 280)));
+            var undo = Assert.Single(Outbox().PendingTaskActions());
+            Assert.Equal((TaskActions.Undo, 43L, 77L), (undo.Action, undo.TaskId!.Value, undo.UndoOf!.Value));
+            Assert.Equal("progress", model.Item(-43)!.Task.People!.First(p => p.MemberId == Me).State);
         });
     }
 

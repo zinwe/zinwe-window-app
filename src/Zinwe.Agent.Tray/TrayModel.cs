@@ -1624,9 +1624,9 @@ public sealed partial class TrayModel : IDisposable
         if (t.RemoteId is not null)
         {
             var queued = Change(t, x => TaskBoard.MarkDone(x, Now), TaskActions.Done);
-            // As in RunTaskAct("finish") and TickStep: only a move to "waiting for the OK" gets "Done · Undo"; the part of
-            // a team task that others still work on keeps the old snack (no Undo the task would then refuse as locked).
-            undoable = item is not null && StatusAfter(item) == "review" && MarkDone(item, queued);
+            // As in RunTaskAct("finish"): a move to "waiting for the OK" gets "Done · Undo", and so does the member's part
+            // of a team task that others still work on (DECISIONS L29: the server logs it "finished", undoable 5 min).
+            undoable = item is not null && MarkDone(item, queued, StatusAfter(item));
         }
         else
         {
