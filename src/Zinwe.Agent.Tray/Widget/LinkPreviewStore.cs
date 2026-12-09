@@ -14,7 +14,11 @@ namespace Zinwe.Agent.Tray.Widget;
 public sealed class LinkPreviewStore
 {
     public const int MaxInFlight = 2;
-    public const int MaxKept = 300;
+    /// <summary>
+    /// Answers kept (a card is a title and a site: a few hundred bytes). More than a fully opened long thread holds: with
+    /// fewer, drawing such a thread dropped cards that its next drawing asked for again, and so on without end.
+    /// </summary>
+    public const int MaxKept = 2000;
     public static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(2);
 
     private readonly Func<string, Task<LinkPreviewReply?>> _ask;
@@ -47,6 +51,15 @@ public sealed class LinkPreviewStore
 
     /// <summary>Cards came in and the asks in hand are done.</summary>
     public event Action? Changed;
+
+    /// <summary>The card for <paramref name="url"/> if one is known now; never asks (the views' "draw again?" check).</summary>
+    public LinkPreview? Peek(string url)
+    {
+        lock (_gate)
+        {
+            return _known.TryGetValue(url, out var card) ? card : null;
+        }
+    }
 
     /// <summary>The card for <paramref name="url"/> if known; else null, and the address is asked for (once).</summary>
     public LinkPreview? Lookup(string url)

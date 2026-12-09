@@ -102,10 +102,18 @@ public partial class ChatView : UserControl
         var rows = m.Thread;
         UpdateQuick(m, rows);
         RenderLists(m);
+        if (_pages > 0 && _atBottom && _keepFromBottom is null)
+        {
+            // L31: back at the newest line, the earlier windows fold away again, so an opened-up chat never stays
+            // expensive to draw.
+            _pages = 0;
+        }
+        // Only the cards of the drawn rows' links: a card for another thread's link does not draw this chat again.
+        var cards = m.CardsSignature(rows.Skip(ThreadWindow.Start(rows.Count, _pages)).Select(r => r.Text));
         var signature = m.FilesSignature + "|" + string.Join("|", rows.Select(r => r.Key + "@" + r.Meta + "@" + r.File + r.Batch?.Count + r.Upload?.Refused + "@" + r.Task?.Status + r.Task?.IsNew
             + string.Concat(r.Task?.Steps.Select(s => s.Done ? "1" : "0") ?? []) + r.Task?.Notes.Count + "@" + r.Task?.Activity.Count + r.Task?.Queued))
             + "#" + m.OpenCard + "#" + m.OpenLog + "#" + m.Now.ToLocalTime().Date.ToString("yyyyMMdd") + "#" + m.OwnerName
-            + "#" + m.PreviewsVersion + "#" + _pages;
+            + "#" + cards + "#" + _pages;
         if (signature == _signature)
         {
             return;
@@ -379,6 +387,14 @@ public partial class ChatView : UserControl
         for (var i = 0; i < from; i++)
         {
             _known.Add(rows[i].Key);
+        }
+        if (from > 0 && rows[from].Kind != ThreadKind.Day
+            && Enumerable.Range(0, from).Reverse().Select(i => rows[i]).FirstOrDefault(r => r.Kind == ThreadKind.Day) is { } day)
+        {
+            // The window starts mid-day: its first rows still get their date line.
+            var edge = DayLine(day.Text);
+            edge.Margin = new Thickness(0, 0, 0, 12);
+            Log.Children.Add(edge);
         }
 
         foreach (var row in rows.Skip(from))

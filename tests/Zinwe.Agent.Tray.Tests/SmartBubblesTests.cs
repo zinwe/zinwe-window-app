@@ -104,6 +104,27 @@ public sealed class SmartBubblesTests
     }
 
     [Theory]
+    [InlineData("```npm install```", "npm install")]
+    [InlineData("```const x = 1```", "const x = 1")]
+    [InlineData("```css```", "css")]
+    public void A_one_line_fence_is_all_code_with_no_language(string line, string code)
+    {
+        var p = SmartBubbles.Of(line);
+        Assert.Equal(new SmartCode("Code", code), p.Code); // Copy takes the whole command, never minus its first word
+        Assert.Empty(p.Segs);
+    }
+
+    [Fact]
+    public void A_language_tag_counts_only_before_a_line_break()
+    {
+        Assert.Equal(new SmartCode("SH", "ls -la"), SmartBubbles.Of("```sh  \nls -la\n```").Code);
+        Assert.Equal(new SmartCode("Code", "python run.py\nmore"), SmartBubbles.Of("```python run.py\nmore```").Code);
+        var mid = SmartBubbles.Of("Run ```npm i``` now");
+        Assert.Equal(new SmartCode("Code", "npm i"), mid.Code);
+        Assert.Equal("Run now", Words(mid));
+    }
+
+    [Theory]
     [InlineData("``` ```")]
     [InlineData("an unclosed ```fence")]
     [InlineData("plain words, nothing smart")]
@@ -129,7 +150,8 @@ public sealed class SmartBubblesTests
     [Theory]
     [InlineData("Your OTP is 123456", "123456")]
     [InlineData("verification code: 482 913", "482913")]
-    [InlineData("PIN 4821 for the door", "4821")]
+    [InlineData("Your login code is 482913", "482913")]
+    [InlineData("security code 123-456", "123456")]
     [InlineData("code 98204 11573", null)] // a phone number, not a code
     [InlineData("see https://zinwe.io/code/123456", null)] // inside a link
     [InlineData("the code has 2 bugs", null)]
@@ -138,10 +160,37 @@ public sealed class SmartBubblesTests
     public void A_sign_in_code_needs_its_word_and_never_takes_a_number_or_a_link(string line, string? otp) =>
         Assert.Equal(otp, SmartBubbles.Of(line).Otp);
 
+    [Theory]
+    [InlineData("Error code 5003")]
+    [InlineData("Use promo code 2024")]
+    [InlineData("Our zip code 94107")]
+    [InlineData("Zip code 400001")]
+    [InlineData("PIN code 560001")]
+    [InlineData("Karnataka, PIN 560001")]
+    [InlineData("PIN 4821 for the door")]
+    [InlineData("The room code is 4512")]
+    [InlineData("invoice code 2024")]
+    [InlineData("My code 123456")]
+    [InlineData("open https://x.example/cb?code=123456 now")]
+    public void A_bare_code_or_pin_is_not_a_sign_in_code_as_on_the_web(string line)
+    {
+        var p = SmartBubbles.Of(line);
+        Assert.Null(p.Otp);
+        Assert.DoesNotContain(p.Segs, s => s.Kind == BubbleSegKind.Otp);
+    }
+
+    [Fact]
+    public void A_pin_code_in_an_address_gives_the_address_chips_only()
+    {
+        var p = SmartBubbles.Of("Ship to 12 MG Road, Bangalore, Karnataka, PIN code 560001");
+        Assert.Null(p.Otp);
+        Assert.Equal(["Open map", "Copy address"], Labels(p));
+    }
+
     [Fact]
     public void A_number_and_a_code_in_one_line_each_get_their_part()
     {
-        var p = SmartBubbles.Of("Call 98204 11573, code 4821");
+        var p = SmartBubbles.Of("Call 98204 11573, OTP 4821");
         Assert.Equal("4821", p.Otp);
         Assert.Equal(["Copy number"], Labels(p));
     }
@@ -152,6 +201,69 @@ public sealed class SmartBubblesTests
     [InlineData("12 Baker Street")]
     public void Ordinary_sentences_are_not_addresses(string line) =>
         Assert.DoesNotContain(SmartBubbles.Of(line).Segs, s => s.Kind == BubbleSegKind.Address);
+
+    [Theory]
+    [InlineData("2 dr visits today, Monday, Tuesday")]
+    [InlineData("We had 2 dr visits today, tomorrow, and Friday")]
+    [InlineData("Got 5 ct of paper, 3 boxes, done")]
+    [InlineData("Add 2 cups, 1 lane, and a st of ideas")]
+    [InlineData("Pick 3 items on the way, then call me, ok")]
+    [InlineData("12 mg road, 560001")]
+    public void A_street_needs_a_capitalised_name_before_its_street_word_as_on_the_web(string line)
+    {
+        var p = SmartBubbles.Of(line);
+        Assert.DoesNotContain(p.Segs, s => s.Kind == BubbleSegKind.Address);
+        Assert.DoesNotContain(p.Chips, c => c.Label == "Open map");
+    }
+
+    [Theory]
+    [InlineData("Venue: BluePeak, 410 Congress Ave, Austin 78701", "410 Congress Ave, Austin 78701")]
+    [InlineData("Ship to 410 Congress Ave, Floor 6, Austin, TX 78701", "410 Congress Ave, Floor 6, Austin, TX 78701")]
+    [InlineData("Office: 221B Baker Street, London, Marylebone. Ring twice", "221B Baker Street, London, Marylebone")]
+    public void Real_addresses_are_still_found(string line, string address) =>
+        Assert.Equal(address, Assert.Single(SmartBubbles.Of(line).Segs, s => s.Kind == BubbleSegKind.Address).Text);
+
+    [Fact]
+    public void A_very_long_line_of_street_like_words_is_read_quickly()
+    {
+        var lines = new[]
+        {
+            string.Concat(Enumerable.Repeat("1 A St ", 300)), // ~2000 characters, a street match every 7
+            string.Concat(Enumerable.Repeat("1 st ", 400)),
+            string.Concat(Enumerable.Repeat("1 A St, B, ", 200)),
+        };
+        foreach (var line in lines)
+        {
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            for (var i = 0; i < 20; i++)
+            {
+                SmartBubbles.FindAddress(line + i); // a new line each time: no cache
+            }
+            Assert.True(watch.ElapsedMilliseconds < 500, $"{watch.ElapsedMilliseconds} ms for 20 long lines");
+            Assert.Equal(line, Words(SmartBubbles.Of(line)));
+        }
+    }
+
+    [Fact]
+    public void A_line_read_once_is_not_classified_again()
+    {
+        var body = "Cache me " + Guid.NewGuid().ToString("N") + " see https://lumen.in/a call 98204 11573";
+        var before = SmartBubbles.Classified;
+        var first = SmartBubbles.Of(body);
+        Assert.Same(first, SmartBubbles.Of(body));
+        Assert.Equal("https://lumen.in/a", SmartBubbles.PreviewUrlOf(body));
+        var carded = SmartBubbles.Of(body, preview: _ => Lumen);
+        Assert.Same(carded, SmartBubbles.Of(body, preview: _ => Lumen));
+        Assert.NotNull(carded.Link);
+        Assert.Equal(2, SmartBubbles.Classified - before); // once without the card, once with it
+        var asked = 0;
+        SmartBubbles.Of(body, preview: _ =>
+        {
+            asked++;
+            return null;
+        });
+        Assert.Equal(1, asked); // a cached line still asks for its card (the store queues the ask)
+    }
 
     [Fact]
     public void An_address_without_a_postal_code_needs_two_commas_and_a_place()
@@ -171,6 +283,23 @@ public sealed class SmartBubblesTests
     }
 
     [Fact]
+    public void Copy_link_counts_in_the_four_chips()
+    {
+        const string line = "Mail a@b.com, office 14 MG Road, Indiranagar, Bengaluru 560038, see https://x.com/a";
+        var carded = SmartBubbles.Of(line, preview: _ => Lumen);
+        Assert.Equal(["Write email", "Copy email", "Copy link"], Labels(carded));
+        Assert.True(carded.Chips.Count <= SmartBubbles.MaxChips);
+        var address = Assert.Single(carded.Segs, s => s.Kind == BubbleSegKind.Address);
+        Assert.False(address.Chipped); // no room for both of its chips: its words stay
+
+        var plain = SmartBubbles.Of(line, preview: _ => null);
+        Assert.Equal(["Write email", "Copy email", "Open map", "Copy address"], Labels(plain));
+
+        var four = SmartBubbles.Of("Call 9820411573 or 9820411574 or 9820411575, see https://x.com/a", preview: _ => Lumen);
+        Assert.Equal(["Copy number", "Copy number", "Copy number", "Copy link"], Labels(four));
+    }
+
+    [Fact]
     public void The_same_number_twice_gets_one_chip()
     {
         var p = SmartBubbles.Of("Call 98204 11573. Again: 98204 11573");
@@ -181,7 +310,7 @@ public sealed class SmartBubblesTests
     [Fact]
     public void Mentions_stay_bold_names_next_to_the_smart_parts()
     {
-        var p = SmartBubbles.Of("@Priya Nair the code is 7781", ["Priya Nair"]);
+        var p = SmartBubbles.Of("@Priya Nair the OTP is 7781", ["Priya Nair"]);
         Assert.Equal([BubbleSegKind.Mention, BubbleSegKind.Text, BubbleSegKind.Otp], p.Segs.Select(s => s.Kind));
     }
 

@@ -273,6 +273,194 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
         });
     }
 
+    [Fact]
+    public void A_code_only_bubble_keeps_the_lines_right_click_menu()
+    {
+        OnSta(_ =>
+        {
+            var replied = 0;
+            var el = SmartBubble.Build("```\nnpm run build\n```", lineMenu: box => [BubbleText.CopyEntry(() => box.CopyNow()), new("Reply", () => replied++)]);
+            var stack = Assert.IsType<StackPanel>(el);
+            Assert.Empty(LogicalDescendants<BubbleText>(stack));
+            // (Checked as entries: a theme menu made on a second test thread can't use the first one's brushes.)
+            var words = Assert.IsType<BubbleText>(stack.GetValue(BubbleText.LentFromProperty));
+            Assert.Equal(["Copy", "Reply"], words.MenuEntries().Select(e => e.Label));
+            words.MenuEntries()[1].Run();
+            Assert.Equal(1, replied);
+            Assert.Equal("```\nnpm run build\n```", words.CopyText); // Copy takes the line as sent
+
+            // The admin chat (no line menu): Copy, in the app's menu look, made on the right-button press.
+            var admin = Assert.IsType<StackPanel>(SmartBubble.Build("```npm install```"));
+            Assert.Null(admin.ContextMenu);
+            admin.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0, System.Windows.Input.MouseButton.Right)
+            {
+                RoutedEvent = UIElement.PreviewMouseRightButtonDownEvent,
+            });
+            Assert.Same(Application.Current.FindResource("Z.Menu"), admin.ContextMenu?.Style);
+            Assert.Equal(["Copy"], ((BubbleText)admin.GetValue(BubbleText.LentFromProperty)).MenuEntries().Select(e => e.Label));
+        });
+    }
+
+    [Fact]
+    public void A_link_card_always_names_the_host_its_click_opens()
+    {
+        OnSta(_ =>
+        {
+            var spoof = SmartBubble.Build("log in here https://evil.example/login", preview: _ => new LinkPreview("PayPal login", "PayPal"));
+            var card = LogicalDescendants<Button>(spoof).Single(b => b.Tag is SmartLink);
+            Assert.Contains(LogicalDescendants<TextBlock>(card), t => t.Text == "PayPal · evil.example");
+            Assert.Equal("Open PayPal login on evil.example in your browser", System.Windows.Automation.AutomationProperties.GetName(card));
+            Assert.Contains(LogicalDescendants<TextBlock>(card), t => t.Text == "E"); // the tile's letter is the host's
+
+            var same = SmartBubble.Build(Smart[0], preview: _ => new LinkPreview("Lumen launch checklist", "lumen.in"));
+            Assert.Contains(LogicalDescendants<TextBlock>(same), t => t.Text == "lumen.in");
+            Assert.Equal("xn--bcher-kva.example", SmartBubble.CardHost("https://www.bücher.example/a"));
+            Assert.Equal("figma.com", SmartBubble.SiteLine("www.figma.com", "figma.com"));
+            Assert.Equal("figma.com", SmartBubble.SiteLine("", "figma.com"));
+            Assert.Equal("Figma · figma.com", SmartBubble.SiteLine("Figma", "figma.com"));
+        });
+    }
+
+    [Fact]
+    public void A_window_that_starts_mid_day_still_has_its_date_line()
+    {
+        var day0 = DateTimeOffset.Now.Date.AddDays(-2).AddHours(9);
+        var bodies = Enumerable.Range(0, 300).Select(i => (At: new DateTimeOffset(day0.AddDays(i / 100).AddMinutes(i % 100)), Body: $"Line {i}")).ToList();
+        Directory.CreateDirectory(_dir);
+        var store = new NotificationStore(Path.Combine(_dir, "notifications-days.json"));
+        store.Save(new NotificationFile([.. bodies.Select((b, i) => new NotificationItem((2000 + i).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            b.At, "info", "", b.Body, Read: true, Kind: "chat"))]));
+        OnSta(model =>
+        {
+            Seed(model, []);
+            var chat = new ChatView { Model = model, Width = 380, Height = 640 };
+            chat.Render();
+            var rows = model.Thread;
+            Assert.True(chat.DrawnFrom > 0);
+            Assert.NotEqual(ThreadKind.Day, rows[chat.DrawnFrom].Kind);
+            var lastDay = rows.Take(chat.DrawnFrom).Last(r => r.Kind == ThreadKind.Day).Text;
+            Assert.IsAssignableFrom<Button>(chat.Log.Children[0]); // Show earlier messages
+            var edge = Assert.IsType<Grid>(chat.Log.Children[1]);
+            Assert.Contains(edge.Children.OfType<TextBlock>(), t => t.Text == lastDay);
+        }, store);
+    }
+
+    [Fact]
+    public void A_group_windows_first_drawn_line_shows_its_senders_name()
+    {
+        OnSta(model =>
+        {
+            var lines = Enumerable.Range(0, 200).Select(i => Msg(i + 1, $"Group line {i}")).ToList(); // all Karan's: one run
+            model.UseForPreview(Status(), new TasksReply(true, TaskBackend.On, [], Now, 1),
+                Reply(lines) with { Thread = new Zinwe.Agent.Core.Chat.ChatThread("conv:3", lines) },
+                new TodosReply(true, TaskBackend.On, [], Me, Now, 1), new TraySettings { ChatPattern = "geek" }, inApp: true,
+                local: new LocalTaskSource(false, _dir));
+            model.OpenConv("conv:3");
+            var thread = new TeamThreadView { Model = model, Width = 380, Height = 640 };
+            thread.Render();
+            Assert.True(thread.DrawnFrom > 0);
+            Assert.Single(LogicalDescendants<TextBlock>(thread), t => t.Text == "Karan"); // the run's name, once
+        });
+    }
+
+    [Fact]
+    public void An_opened_up_thread_is_not_drawn_again_for_another_threads_card_and_folds_back_at_the_bottom()
+    {
+        OnSta(model =>
+        {
+            model.UsePreviewPipe(url => Task.FromResult<LinkPreviewReply?>(new LinkPreviewReply(true, url, new LinkPreview("Card " + url, "zinwe.io"))));
+            const int total = 300;
+            Seed(model, Enumerable.Range(0, total).Select(i => Msg(i + 1, Worst(i), mine: i % 3 == 0)).ToList());
+            model.OpenConv("conv:7");
+            var thread = new TeamThreadView { Model = model, Width = 380, Height = 640 };
+            thread.Render();
+            Layout(thread);
+            Pump(); // the drawn lines' cards come in
+            thread.Render();
+            Layout(thread);
+            var scroll = Descendants<ScrollViewer>(thread).First();
+            while (thread.DrawnFrom > 0)
+            {
+                scroll.ScrollToTop(); // the reader goes up to "Show earlier messages"
+                Layout(thread);
+                Pump();
+                thread.ShowEarlier();
+                Layout(thread);
+                Pump();
+                thread.Render(); // this thread's own new cards came in: drawn again, as they should be
+                Layout(thread);
+                Pump();
+            }
+            var builds = thread.Builds;
+
+            // A card for a link in another thread: this one is not drawn again (it was, on every card, before).
+            Assert.Null(model.PreviewFor("https://elsewhere.example/x"));
+            Pump();
+            Assert.NotNull(model.PreviewFor("https://elsewhere.example/x"));
+            var watch = Stopwatch.StartNew();
+            thread.Render();
+            Layout(thread);
+            output.WriteLine($"Fully opened {total}-line thread, another thread's card came in: {watch.ElapsedMilliseconds} ms");
+            Assert.Equal(builds, thread.Builds);
+            Assert.True(watch.ElapsedMilliseconds < 300, $"{watch.ElapsedMilliseconds} ms");
+
+            // Not at the bottom: the reader's earlier lines stay.
+            thread.Render();
+            Assert.Equal(0, thread.DrawnFrom);
+
+            // Back at the newest line: the earlier windows fold away, and the thread is cheap to draw again.
+            scroll.ScrollToEnd();
+            Layout(thread);
+            Pump();
+            watch.Restart();
+            thread.Render();
+            Layout(thread);
+            output.WriteLine($"Folded back to the newest window: {watch.ElapsedMilliseconds} ms");
+            Assert.Equal(total - ThreadWindow.Lines, thread.DrawnFrom);
+        });
+    }
+
+    [Fact]
+    public void An_opened_up_admin_chat_folds_back_when_the_reader_is_at_the_bottom()
+    {
+        var store = Notes(Enumerable.Range(0, 300).Select(i => $"Line {i}").ToList());
+        OnSta(model =>
+        {
+            Seed(model, []);
+            var chat = new ChatView { Model = model, Width = 380, Height = 640 };
+            chat.Render();
+            Layout(chat);
+            Pump();
+            var rows = model.Thread.Count;
+            chat.Scroller.ScrollToTop(); // the reader goes up to "Show earlier messages"
+            Layout(chat);
+            Pump();
+            chat.ShowEarlier();
+            Layout(chat);
+            Pump();
+            chat.Render();
+            Assert.Equal(ThreadWindow.Start(rows, 1), chat.DrawnFrom); // reading earlier lines: they stay
+            chat.Scroller.ScrollToEnd();
+            Layout(chat);
+            Pump();
+            chat.Render();
+            Assert.Equal(ThreadWindow.Start(rows, 0), chat.DrawnFrom);
+        }, store);
+    }
+
+    [Fact]
+    public void A_task_chat_opened_again_shows_its_newest_lines_first()
+    {
+        OnSta(model =>
+        {
+            model.ShowEarlier("task:9");
+            model.ShowEarlier("task:9");
+            Assert.Equal(2, model.EarlierPages("task:9"));
+            model.ResetEarlier("task:9");
+            Assert.Equal(0, model.EarlierPages("task:9"));
+        });
+    }
+
     // ---- The screens, light and dark -------------------------------------------------------------------------------
 
     [Fact]

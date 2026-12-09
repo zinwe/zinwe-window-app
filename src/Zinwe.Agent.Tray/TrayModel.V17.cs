@@ -56,11 +56,41 @@ public sealed partial class TrayModel
     /// </summary>
     public LinkPreview? PreviewFor(string url) => Status is { State: AgentState.Connected } ? Previews.Lookup(url) : null;
 
-    /// <summary>Goes up when a card comes in (the thread views compare it before drawing again).</summary>
+    /// <summary>Goes up when a card comes in anywhere (any thread).</summary>
     public int PreviewsVersion => _previews?.Version ?? 0;
+
+    /// <summary>
+    /// Which of these lines' links have a card now (the thread views compare it before drawing again): a card that came in
+    /// for another thread's link does not draw this one again. Never asks for a card. <paramref name="names"/> = the
+    /// names the bubbles are read with (so the lines come from the same cache).
+    /// </summary>
+    public string CardsSignature(IEnumerable<string?> bodies, IEnumerable<string?>? names = null)
+    {
+        if (_previews is not { } store || Status is not { State: AgentState.Connected })
+        {
+            return "-";
+        }
+        var list = names?.ToList();
+        var hash = new HashCode();
+        var cards = 0;
+        foreach (var body in bodies)
+        {
+            if (string.IsNullOrEmpty(body) || SmartBubbles.PreviewUrlOf(body, list) is not { } url || store.Peek(url) is not { } card)
+            {
+                continue;
+            }
+            hash.Add(url, StringComparer.Ordinal);
+            hash.Add(card);
+            cards++;
+        }
+        return cards + ":" + hash.ToHashCode().ToString(System.Globalization.CultureInfo.InvariantCulture);
+    }
 
     /// <summary>How many times "Show earlier messages" was pressed in the thread <paramref name="key"/> (a task's chat).</summary>
     public int EarlierPages(string key) => _earlier.TryGetValue(key, out var n) ? n : 0;
+
+    /// <summary>A task's chat opened again: its newest lines first (the earlier windows are folded away).</summary>
+    public void ResetEarlier(string key) => _earlier.Remove(key);
 
     /// <summary>"Show earlier messages" in a task's chat: one more window of older lines.</summary>
     public void ShowEarlier(string key)

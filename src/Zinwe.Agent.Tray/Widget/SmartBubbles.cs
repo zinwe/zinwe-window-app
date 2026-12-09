@@ -64,19 +64,35 @@ public static partial class SmartBubbles
     public const string IcoPin = "M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11zM12 12.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z";
     public const string IcoOpen = "M14 5h5v5M19 5l-8 8M11 7H6a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-5";
 
-    /// <summary>```lang, then the code, then ``` (the first block in a line).</summary>
-    [GeneratedRegex(@"```([A-Za-z0-9_+#.-]{0,20})[ \t]*\r?\n?([\s\S]*?)```", RegexOptions.CultureInvariant)]
+    /// <summary>
+    /// ```lang, then the code, then ``` (the first block in a line). A language tag counts only when a line break follows
+    /// it (as on the web, classify.ts FENCE): ```npm install``` is all code, never language "NPM" and code "install".
+    /// </summary>
+    [GeneratedRegex(@"```(?:([A-Za-z0-9_+#.-]{1,20})[ \t]*\r?\n|[ \t]*\r?\n)?([\s\S]*?)```", RegexOptions.CultureInvariant)]
     private static partial Regex Fence();
 
-    /// <summary>A sign-in code: 4 to 8 digits (or "123 456") within a few words after "code", "OTP", "PIN", "passcode" or "verification".</summary>
-    [GeneratedRegex(@"\b(?:code|otp|pin|passcode|verification)\b[^\d\n]{0,24}?(\d{3}[ -]?\d{3}|\d{4,8})\b(?![\d-]?\d)",
+    /// <summary>
+    /// A sign-in code: 4 to 8 digits (or "123 456") within a few words after the web's OTP words (classify.ts OTP):
+    /// "OTP", "passcode", "verification (code)", or sign-in / log-in / security / auth / one-time / access / confirmation
+    /// followed by code / pin / password. A bare "code" or "PIN" is not enough: error, promo, zip, PIN (postal), room and
+    /// invoice codes are numbers too.
+    /// </summary>
+    [GeneratedRegex(@"\b(?:otp|passcode|verification(?:\s+code)?|(?:sign[ -]?in|log[ -]?in|security|auth(?:entication)?|one[ -]time|access|confirmation)\s+(?:code|pin|password))\b[^\d\n]{0,24}?(\d{3}[ -]?\d{3}|\d{4,8})\b(?![\d-]?\d)",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OtpPattern();
 
-    /// <summary>A house number ("4th", "12B", "221") then, within 40 characters, a street word.</summary>
-    [GeneratedRegex(@"\b\d{1,5}(?:st|nd|rd|th|[A-Za-z])?,?\s+[^\n]{0,40}?\b(?:street|st|road|rd|avenue|ave|lane|ln|boulevard|blvd|drive|dr|marg|nagar|colony|sector|plaza|highway|hwy|way|court|ct)\b",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    /// <summary>
+    /// A house number ("4th", "12B", "221"), then a street NAME of 1 to 4 words that each start with a capital or a digit
+    /// (a word may end in a comma: "4th Floor, Prestige Tower, MG Road"), then a street word. The web's STREET rule
+    /// (classify.ts), with the ordinal and the comma the WinChat board's address needs: "2 dr visits" and "5 ct of paper"
+    /// are not streets.
+    /// </summary>
+    [GeneratedRegex(@"\b\d{1,5}(?:st|nd|rd|th|ST|ND|RD|TH|[A-Za-z])?,?[ \t]+(?:[A-Z0-9][A-Za-z0-9.'&-]*,?[ \t]+){1,4}?(?i:street|st|road|rd|avenue|ave|lane|ln|boulevard|blvd|drive|dr|marg|nagar|colony|sector|plaza|highway|hwy|way|court|ct)\b",
+        RegexOptions.CultureInvariant)]
     private static partial Regex Street();
+
+    /// <summary>At most this many street matches are tried on one line (a long line of "1 A St 1 A St …" stays cheap).</summary>
+    internal const int MaxStreetTries = 3;
 
     [GeneratedRegex(@"\b\d{5,6}\b", RegexOptions.CultureInvariant)]
     private static partial Regex Postal();
@@ -84,13 +100,65 @@ public static partial class SmartBubbles
     [GeneratedRegex(@"\n{3,}", RegexOptions.CultureInvariant)]
     private static partial Regex Blank();
 
+    /// <summary>How many classified lines are kept (a thread drawn again reads its lines from here, not again).</summary>
+    internal const int MaxCached = 2000;
+
+    private static readonly object CacheGate = new();
+    private static readonly Dictionary<string, SmartParts> Cache = new(StringComparer.Ordinal);
+    private static readonly Queue<string> CacheOrder = new();
+
+    /// <summary>Lines classified, not read from the cache (tests).</summary>
+    internal static int Classified;
+
     /// <summary>
     /// The smart parts of <paramref name="body"/>. <paramref name="names"/> = the people an "@Name" may point at;
-    /// <paramref name="preview"/> = the preview card the tray holds for a link address (null: none yet, or none at all).
+    /// <paramref name="preview"/> = the preview card the tray holds for a link address (null: none yet, or none at all;
+    /// it is asked every time, so a card not known yet is asked for). A line read before (same words, names and card) is
+    /// answered from a small cache: a thread drawn again does not classify its lines again.
     /// </summary>
     public static SmartParts Of(string? body, IEnumerable<string?>? names = null, Func<string, LinkPreview?>? preview = null)
     {
         body ??= "";
+        var list = names?.ToList();
+        var key = body + "\u0001" + (list is null ? "\u0002" : string.Join("\u0003", list));
+        var plain = Cached(key, () => Read(body, list, null));
+        if (plain.PreviewUrl is not { } url || preview?.Invoke(url) is not { } card)
+        {
+            return plain;
+        }
+        return Cached(key + "\u0004" + card.Title + "\u0005" + card.Site + "\u0005" + card.Icon, () => Read(body, list, card));
+    }
+
+    /// <summary>The first web address of a line that may get a card (what <see cref="SmartParts.PreviewUrl"/> says), from the cache.</summary>
+    public static string? PreviewUrlOf(string? body, IEnumerable<string?>? names = null) => Of(body, names).PreviewUrl;
+
+    private static SmartParts Cached(string key, Func<SmartParts> read)
+    {
+        lock (CacheGate)
+        {
+            if (Cache.TryGetValue(key, out var known))
+            {
+                return known;
+            }
+        }
+        var parts = read();
+        lock (CacheGate)
+        {
+            if (Cache.TryAdd(key, parts))
+            {
+                CacheOrder.Enqueue(key);
+                while (Cache.Count > MaxCached && CacheOrder.TryDequeue(out var oldest))
+                {
+                    Cache.Remove(oldest);
+                }
+            }
+        }
+        return parts;
+    }
+
+    private static SmartParts Read(string body, IReadOnlyList<string?>? names, LinkPreview? card)
+    {
+        Interlocked.Increment(ref Classified);
         var text = body;
         SmartCode? code = null;
         if (body.Contains("```", StringComparison.Ordinal) && Fence().Match(body) is { Success: true } fence)
@@ -99,7 +167,13 @@ public static partial class SmartBubbles
             if (inner.Trim().Length > 0)
             {
                 code = new SmartCode(LangLabel(fence.Groups[1].Value), inner.TrimStart('\r', '\n'));
-                text = Blank().Replace(body[..fence.Index] + body[(fence.Index + fence.Length)..], "\n\n").Trim();
+                var before = body[..fence.Index];
+                var after = body[(fence.Index + fence.Length)..];
+                if (before.EndsWith(' ') || before.EndsWith('\t'))
+                {
+                    before = after.StartsWith(' ') || after.StartsWith('\t') ? before[..^1] : before; // "Run ```x``` now": one space
+                }
+                text = Blank().Replace(before + after, "\n\n").Trim();
             }
         }
 
@@ -125,8 +199,12 @@ public static partial class SmartBubbles
 
         // The one link a card may be asked for: the first web address (L33: one card a bubble, as on the board).
         var previewUrl = segs.FirstOrDefault(s => s.Kind == BubbleSegKind.Url && LinkPreviews.IsPreviewable(s.Target))?.Target;
-        SmartLink? link = previewUrl is not null && preview?.Invoke(previewUrl) is { } card ? new SmartLink(previewUrl, card) : null;
+        SmartLink? link = previewUrl is not null && card is not null ? new SmartLink(previewUrl, card) : null;
 
+        // At most MaxChips chips a bubble, "Copy link" counted: a carded link's chip always comes, so the others share
+        // what is left (a sign-in code has its own box, not a chip).
+        var room = MaxChips - (link is null ? 0 : 1);
+        var others = 0;
         var chips = new List<SmartChip>();
         var chipped = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < segs.Count; i++)
@@ -166,9 +244,11 @@ public static partial class SmartBubbles
                 _ => Array.Empty<SmartChip>(),
             };
             // A link card's chip and a sign-in code's box always come; the others while there is room for all of theirs.
-            if (s.Kind is BubbleSegKind.Otp or BubbleSegKind.Url || chips.Count + add.Length <= MaxChips)
+            var always = s.Kind is BubbleSegKind.Otp or BubbleSegKind.Url;
+            if (always || others + add.Length <= room)
             {
                 chips.AddRange(add);
+                others += always ? 0 : add.Length;
                 chipped.Add(key);
                 segs[i] = s with { Chipped = true };
             }
@@ -212,17 +292,30 @@ public static partial class SmartBubbles
     /// <summary>
     /// A street address in the text: from a house number with a street word after it, to the postal code (5 or 6 digits)
     /// on that line, else to the end of the sentence when that part has two commas and a capitalised place name after
-    /// them ("14 MG Road, Indiranagar, Bengaluru"). Never across a link, email or number. Null when there is none.
+    /// them ("14 MG Road, Indiranagar, Bengaluru"). Never across a link, email or number. Null when there is none. At
+    /// most <see cref="MaxStreetTries"/> street matches are tried a line, with no substrings made (a teammate's very long
+    /// line can't make a thread slow to draw).
     /// </summary>
     internal static (int Start, int Length)? FindAddress(string text, IReadOnlyList<(int Start, int End)>? taken = null)
     {
+        var lineEnd = -1;
+        var tries = 0;
         foreach (Match street in Street().Matches(text))
         {
             var start = street.Index;
-            var lineEnd = text.IndexOf('\n', start);
-            if (lineEnd < 0)
+            if (start >= lineEnd)
             {
-                lineEnd = text.Length;
+                // A new line: its own tries.
+                lineEnd = text.IndexOf('\n', start);
+                if (lineEnd < 0)
+                {
+                    lineEnd = text.Length;
+                }
+                tries = 0;
+            }
+            if (++tries > MaxStreetTries)
+            {
+                continue;
             }
             var afterStreet = street.Index + street.Length;
             int end;
@@ -234,10 +327,7 @@ public static partial class SmartBubbles
             else
             {
                 end = SentenceEnd(text, afterStreet, lineEnd);
-                var span = text[start..end];
-                var commas = span.Count(c => c == ',');
-                var place = span[street.Length..].Split(',').Skip(1).Any(p => p.TrimStart() is { Length: > 1 } w && char.IsUpper(w[0]));
-                if (commas < 2 || !place)
+                if (!CommasAndPlace(text, start, afterStreet, end))
                 {
                     continue;
                 }
@@ -254,6 +344,36 @@ public static partial class SmartBubbles
             return (start, length);
         }
         return null;
+    }
+
+    /// <summary>
+    /// [start, end) holds two commas or more, and after the street (<paramref name="afterStreet"/>) a comma is followed
+    /// by a capitalised place name of two letters or more ("…, Bengaluru").
+    /// </summary>
+    private static bool CommasAndPlace(string text, int start, int afterStreet, int end)
+    {
+        var commas = 0;
+        var place = false;
+        for (var i = start; i < end; i++)
+        {
+            if (text[i] != ',')
+            {
+                continue;
+            }
+            commas++;
+            if (place || i < afterStreet)
+            {
+                continue;
+            }
+            var j = i + 1;
+            while (j < end && char.IsWhiteSpace(text[j]))
+            {
+                j++;
+            }
+            var stop = text.IndexOf(',', j, end - j);
+            place = j < end && char.IsUpper(text[j]) && (stop < 0 ? end : stop) - j > 1;
+        }
+        return commas >= 2 && place;
     }
 
     /// <summary>The end of the sentence at or after <paramref name="from"/>: a full stop, ! or ? before a space or the line's end.</summary>

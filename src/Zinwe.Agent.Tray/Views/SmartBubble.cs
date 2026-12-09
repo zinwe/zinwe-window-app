@@ -39,6 +39,11 @@ internal static class SmartBubble
         {
             stack.Children.Add(words);
         }
+        else
+        {
+            // Only a code block: no words to right-click, so the bubble itself keeps the line's menu (Copy, Reply, Edit…).
+            words.LendMenuTo(stack);
+        }
         if (parts.Code is { } code)
         {
             stack.Children.Add(Spaced(CodeBox(code), stack));
@@ -222,16 +227,17 @@ internal static class SmartBubble
     internal static Button LinkCard(SmartLink link)
     {
         var p = link.Preview;
+        var host = CardHost(link.Url);
         var initial = new TextBlock
         {
-            Text = (p.Site.Length > 0 ? p.Site[..1] : "?").ToUpperInvariant(), FontSize = 14, FontWeight = FontWeights.Bold,
+            Text = (host.Length > 0 ? host[..1] : p.Site.Length > 0 ? p.Site[..1] : "?").ToUpperInvariant(), FontSize = 14, FontWeight = FontWeights.Bold,
             HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
         };
         initial.SetResourceReference(TextBlock.ForegroundProperty, "Z.Ink2");
         var tile = new Border { Width = 36, Height = 36, CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Child = initial }
             .Res(Border.BackgroundProperty, "Z.Fill").Res(Border.BorderBrushProperty, "Z.Line");
         var title = Ui.Text(p.Title, 13, FontWeights.SemiBold, "Z.Ink", trim: true);
-        var site = Ui.Text(p.Site, 12, fg: "Z.Muted", trim: true);
+        var site = Ui.Text(SiteLine(p.Site, host), 12, fg: "Z.Muted", trim: true);
         var texts = new StackPanel { Margin = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, Children = { title, site } };
         var arrow = new Mark(SmartBubbles.IcoOpen, "Z.Muted", 15) { VerticalAlignment = VerticalAlignment.Center };
         var grid = new Grid();
@@ -250,7 +256,7 @@ internal static class SmartBubble
             Content = face, Style = (Style)Application.Current.FindResource("Z.TvBare"), HorizontalAlignment = HorizontalAlignment.Stretch, Tag = link,
             ToolTip = link.Url,
         };
-        AutomationProperties.SetName(b, $"Open {p.Title} on {p.Site} in your browser");
+        AutomationProperties.SetName(b, $"Open {p.Title} on {(host.Length > 0 ? host : p.Site)} in your browser");
         b.MouseEnter += (_, _) => face.SetResourceReference(Border.BorderBrushProperty, "Z.Ink2");
         b.MouseLeave += (_, _) => face.SetResourceReference(Border.BorderBrushProperty, "Z.Line");
         b.Click += (_, e) =>
@@ -259,6 +265,35 @@ internal static class SmartBubble
             ChatLinks.OpenOutside(link.Url);
         };
         return b;
+    }
+
+    /// <summary>
+    /// The host a card's click opens, as ASCII (punycode for an international name, so a look-alike can't pass as the
+    /// real one), without "www.". Empty when the address can't be read.
+    /// </summary>
+    internal static string CardHost(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return "";
+        }
+        var host = uri.IdnHost.TrimEnd('.');
+        return host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? host[4..] : host;
+    }
+
+    /// <summary>
+    /// The line under a card's title. The site's name comes from the page (its author picks it), so it never stands
+    /// alone: the host the click opens is always on the line ("lumen.in", or "PayPal · evil.example").
+    /// </summary>
+    internal static string SiteLine(string site, string host)
+    {
+        site = site.Trim();
+        if (host.Length == 0)
+        {
+            return site;
+        }
+        var bare = site.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? site[4..] : site;
+        return site.Length == 0 || bare.Equals(host, StringComparison.OrdinalIgnoreCase) ? host : site + " · " + host;
     }
 
     /// <summary>

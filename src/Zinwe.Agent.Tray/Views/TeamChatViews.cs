@@ -276,6 +276,7 @@ public sealed class TeamThreadView : UserControl
     private long? _editingId;
     private int _pages; // v1.7 (L31): "Show earlier messages" presses in this thread
     private double? _keepFromBottom; // where the reader was, kept while earlier lines come in above
+    private bool _atBottom = true; // the reader is at the newest line
 
     // v1.4.1 · the "@" list over the composer: the group's people filtered by what follows the "@".
     private readonly Border _mentionBox = new() { CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(1), Margin = new Thickness(0, 0, 0, 8),
@@ -289,6 +290,7 @@ public sealed class TeamThreadView : UserControl
     public TeamThreadView()
     {
         _scroll = new ScrollViewer { Content = _lines, Style = (Style)Application.Current.FindResource("Z.Scroll") };
+        _scroll.ScrollChanged += (_, _) => _atBottom = _scroll.VerticalOffset >= _scroll.ScrollableHeight - 24;
         _composer.SetResourceReference(Border.BorderBrushProperty, "Z.Line");
         _composer.SetResourceReference(Border.BackgroundProperty, "Z.Surface");
         _mentionBox.SetResourceReference(Border.BackgroundProperty, "Z.Surface");
@@ -359,8 +361,23 @@ public sealed class TeamThreadView : UserControl
         {
             _pages = 0; // another thread: its newest lines first
         }
-        var sig = m.ChatOpen + "|" + m.FilesSignature + $"|{m.PreviewsVersion}|{_pages}|" + string.Join("#", lines)
-            + $"|{m.TeamReplyTo?.Id}|{m.TeamEditing?.Id}|{m.DeleteAsk?.Id}|{canPost}|{m.Report}|{m.Now:yyyyMMddHHmm}|{m.ChatPattern}|"
+        else if (_pages > 0 && _atBottom && _keepFromBottom is null)
+        {
+            // L31: back at the newest line, the earlier windows fold away again, so an opened-up thread never stays
+            // expensive to draw.
+            _pages = 0;
+        }
+        var from = ThreadWindow.Start(lines.Count, _pages);
+        var drawn = lines.Skip(from).ToList();
+        // Only the cards of this thread's drawn links, and the minute only when a drawn task card can show it ("Undo
+        // m:ss", due times); else the day (Today / Yesterday lines). A card for another thread or a new minute does not
+        // draw this one again.
+        var clock = drawn.Any(l => l.Message.TaskId is not null)
+            ? m.Now.ToString("yyyyMMddHHmm", CultureInfo.InvariantCulture)
+            : m.Now.ToLocalTime().ToString("yyyyMMdd", CultureInfo.InvariantCulture);
+        var cards = m.CardsSignature(drawn.Select(LineText), m.MentionNames);
+        var sig = m.ChatOpen + "|" + m.FilesSignature + $"|{cards}|{_pages}|" + string.Join("#", lines)
+            + $"|{m.TeamReplyTo?.Id}|{m.TeamEditing?.Id}|{m.DeleteAsk?.Id}|{canPost}|{m.Report}|{clock}|{m.ChatPattern}|"
             + string.Join(",", m.MentionNames) + "|"
             + string.Join(",", lines.Where(l => l.Message.TaskId is not null).Select(l => l.Message.TaskId is { } id && m.ItemByRemote(id) is { } i
                 ? System.Text.Json.JsonSerializer.Serialize(i.Task) + m.TaskChatSummary(i) : ""));
@@ -405,12 +422,17 @@ public sealed class TeamThreadView : UserControl
     internal void ShowEarlier()
     {
         _keepFromBottom = _scroll.ExtentHeight - _scroll.VerticalOffset;
+        _atBottom = false;
         _pages++;
         Render();
     }
 
+    /// <summary>How many times the lines were drawn (tests: what does and doesn't draw a thread again).</summary>
+    internal int Builds { get; private set; }
+
     private void BuildLines(TrayModel m, IReadOnlyList<TeamLine> lines)
     {
+        Builds++;
         _lines.Children.Clear();
         var group = m.OpenConversation?.IsGroup ?? false;
         if (lines.Count == 0)
@@ -442,7 +464,7 @@ public sealed class TeamThreadView : UserControl
                 _lines.Children.Add(DateLine(day, m.Now));
                 lastDay = day;
             }
-            var prev = i > 0 ? lines[i - 1] : null;
+            var prev = i > from ? lines[i - 1] : null; // the first drawn line starts a run (its sender's name in a group)
             var next = i < lines.Count - 1 ? lines[i + 1] : null;
             if (l.Message.System)
             {

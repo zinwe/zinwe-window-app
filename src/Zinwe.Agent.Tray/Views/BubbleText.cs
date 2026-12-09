@@ -136,6 +136,29 @@ internal sealed class BubbleText : Border
     }
 
     /// <summary>
+    /// v1.7 · for a bubble with no words (only a code block): <paramref name="host"/> carries this line's right-click menu
+    /// (the same items, filled again each time it opens), as the words would.
+    /// </summary>
+    internal void LendMenuTo(FrameworkElement host)
+    {
+        host.SetValue(LentFromProperty, this);
+        // Made on the right-button press (as on the words), filled each time it opens.
+        host.PreviewMouseRightButtonDown += (_, _) =>
+            host.ContextMenu ??= new ContextMenu { Style = _lineMenu is null ? Application.Current?.TryFindResource("Z.Menu") as Style : null };
+        host.ContextMenuOpening += (_, _) =>
+        {
+            if (host.ContextMenu is { } menu)
+            {
+                Materialize(menu, MenuEntries());
+            }
+        };
+    }
+
+    /// <summary>The words whose menu an element carries (<see cref="LendMenuTo"/>).</summary>
+    internal static readonly DependencyProperty LentFromProperty =
+        DependencyProperty.RegisterAttached("LentFrom", typeof(BubbleText), typeof(BubbleText));
+
+    /// <summary>
     /// Fill <paramref name="menu"/> with <paramref name="entries"/>. A menu in the app's look (Z.Menu) gets its items in
     /// that look (Z.MenuItem shows the shortcut from Tag); a menu without a style keeps the theme's items.
     /// </summary>
