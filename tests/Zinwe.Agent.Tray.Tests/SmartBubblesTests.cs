@@ -124,6 +124,29 @@ public sealed class SmartBubblesTests
         Assert.Equal("Run now", Words(mid));
     }
 
+    [Fact]
+    public void Up_to_three_fenced_blocks_become_code_boxes_as_on_the_web_L66()
+    {
+        var t = "```";
+        var p = SmartBubbles.Of($"First {t}npm i{t} then {t}sh\nnpm run build\n{t} and {t}git push{t} last {t}rm -rf x{t} end");
+        Assert.Equal(3, SmartBubbles.MaxFences);
+        Assert.Equal([new SmartCode("Code", "npm i"), new SmartCode("SH", "npm run build"), new SmartCode("Code", "git push")], p.Codes);
+        Assert.Equal(p.Codes[0], p.Code); // the first box keeps its old place
+        // The fourth block stays in the words as written (the web's MAX_FENCES rule).
+        Assert.Equal($"First then and last {t}rm -rf x{t} end", Words(p));
+
+        // An empty block stays in the words and doesn't count toward the three.
+        var empty = SmartBubbles.Of($"a {t} {t} b {t}x{t} c {t}y{t} d {t}z{t}");
+        Assert.Equal(["x", "y", "z"], empty.Codes.Select(c => c.Text));
+        Assert.StartsWith($"a {t} {t} b", Words(empty), StringComparison.Ordinal);
+
+        // One block: exactly the v1.7 bubble (no extra boxes).
+        var one = SmartBubbles.Of($"{t}npm install{t}");
+        Assert.Single(one.Codes);
+        Assert.Null(one.MoreCodes);
+        Assert.Empty(SmartBubbles.Of("no code here").Codes);
+    }
+
     [Theory]
     [InlineData("``` ```")]
     [InlineData("an unclosed ```fence")]

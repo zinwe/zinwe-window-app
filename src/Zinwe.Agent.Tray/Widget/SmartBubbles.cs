@@ -34,10 +34,17 @@ public sealed record SmartParts(
     SmartLink? Link,
     string? Otp,
     IReadOnlyList<SmartChip> Chips,
-    string? PreviewUrl)
+    string? PreviewUrl,
+    IReadOnlyList<SmartCode>? MoreCodes = null)
 {
     /// <summary>Nothing under the words: the bubble is exactly the v1.6 one.</summary>
     public bool IsPlain => Code is null && Link is null && Otp is null && Chips.Count == 0;
+
+    /// <summary>
+    /// Every code box of the bubble, in the order written: <see cref="Code"/> (the first fenced block), then
+    /// <see cref="MoreCodes"/>. At most <see cref="SmartBubbles.MaxFences"/> (DECISIONS L66, the web's MAX_FENCES).
+    /// </summary>
+    public IReadOnlyList<SmartCode> Codes => Code is null ? [] : [Code, .. MoreCodes ?? []];
 }
 
 /// <summary>
@@ -54,6 +61,12 @@ public static partial class SmartBubbles
 {
     /// <summary>At most this many chips under one bubble (a link card's "Copy link" always comes with its card).</summary>
     public const int MaxChips = 4;
+
+    /// <summary>
+    /// At most this many fenced blocks of one line become code boxes; later ones stay in the words as written. The same
+    /// number as the web (classify.ts MAX_FENCES = 3, DECISIONS L66).
+    /// </summary>
+    public const int MaxFences = 3;
 
     /// <summary>Google Maps' search address (L44: "Open map" opens it in the default browser).</summary>
     public const string MapsSearch = "https://www.google.com/maps/search/?api=1&query=";
@@ -160,22 +173,40 @@ public static partial class SmartBubbles
     {
         Interlocked.Increment(ref Classified);
         var text = body;
-        SmartCode? code = null;
-        if (body.Contains("```", StringComparison.Ordinal) && Fence().Match(body) is { Success: true } fence)
+        var codes = new List<SmartCode>();
+        if (body.Contains("```", StringComparison.Ordinal))
         {
-            var inner = fence.Groups[2].Value.TrimEnd();
-            if (inner.Trim().Length > 0)
+            // Up to MaxFences blocks become boxes (L66, as the web's classify.ts): an empty block stays in the words and
+            // doesn't count; a block past the third stays in the words as written.
+            var kept = new System.Text.StringBuilder();
+            var last = 0;
+            foreach (Match fence in Fence().Matches(body))
             {
-                code = new SmartCode(LangLabel(fence.Groups[1].Value), inner.TrimStart('\r', '\n'));
-                var before = body[..fence.Index];
-                var after = body[(fence.Index + fence.Length)..];
-                if (before.EndsWith(' ') || before.EndsWith('\t'))
+                if (codes.Count >= MaxFences)
                 {
-                    before = after.StartsWith(' ') || after.StartsWith('\t') ? before[..^1] : before; // "Run ```x``` now": one space
+                    break;
                 }
-                text = Blank().Replace(before + after, "\n\n").Trim();
+                var inner = fence.Groups[2].Value.TrimEnd();
+                if (inner.Trim().Length == 0)
+                {
+                    continue;
+                }
+                codes.Add(new SmartCode(LangLabel(fence.Groups[1].Value), inner.TrimStart('\r', '\n')));
+                var before = body[last..fence.Index];
+                var after = body[(fence.Index + fence.Length)..];
+                if ((before.EndsWith(' ') || before.EndsWith('\t')) && (after.StartsWith(' ') || after.StartsWith('\t')))
+                {
+                    before = before[..^1]; // "Run ```x``` now": one space
+                }
+                kept.Append(before);
+                last = fence.Index + fence.Length;
+            }
+            if (codes.Count > 0)
+            {
+                text = Blank().Replace(kept.Append(body[last..]).ToString(), "\n\n").Trim();
             }
         }
+        var code = codes.Count > 0 ? codes[0] : null;
 
         var segs = BubbleSegments.Segments(text, names).ToList();
         var taken = Taken(segs);
@@ -253,7 +284,7 @@ public static partial class SmartBubbles
                 segs[i] = s with { Chipped = true };
             }
         }
-        return new SmartParts(body, segs, code, link, otp, chips, previewUrl);
+        return new SmartParts(body, segs, code, link, otp, chips, previewUrl, codes.Count > 1 ? [.. codes.Skip(1)] : null);
     }
 
     /// <summary>The header word of a code block: "Code" with no language, "CSS" / "JSON" for the short ones, else "Python".</summary>

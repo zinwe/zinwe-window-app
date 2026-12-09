@@ -44,7 +44,7 @@ internal static class SmartBubble
             // Only a code block: no words to right-click, so the bubble itself keeps the line's menu (Copy, Reply, Edit…).
             words.LendMenuTo(stack);
         }
-        if (parts.Code is { } code)
+        foreach (var code in parts.Codes) // up to 3 (L66)
         {
             stack.Children.Add(Spaced(CodeBox(code), stack));
         }

@@ -84,6 +84,11 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
             Assert.Contains(LogicalDescendants<TextBlock>(code.El), t => t.Text.StartsWith(".hero h1 {", StringComparison.Ordinal));
             Assert.Equal("Looks good. The headline style from the build, if you want to match the mock:", Text(code.Words));
 
+            // L66: three fenced blocks draw three code boxes in one bubble, in the order written.
+            var fence = "```";
+            var three = Parts(SmartBubble.Build($"{fence}a1{fence} and {fence}b2{fence} and {fence}c3{fence}"));
+            Assert.Equal(["a1", "b2", "c3"], LogicalDescendants<TextBlock>(three.El).Select(x => x.Text).Where(x => x is "a1" or "b2" or "c3"));
+
             var otp = Parts(SmartBubble.Build(Smart[2]));
             Assert.Equal(["Copy code"], Chips(otp.El).Select(c => c.Label));
             Assert.Equal("482913", string.Concat(LogicalDescendants<TextBlock>(otp.El).Where(t => t.FontSize == 18).Select(t => t.Text)));
