@@ -376,9 +376,10 @@ public sealed partial class TrayModel
                 break;
             case "finish":
                 var finished = ActRemote(item, TaskActions.Finish);
-                // v1.6: a move to "waiting for the OK" can be undone for 5 minutes ("Done · Undo"); a part of a team
-                // task (others still at it) keeps its words.
-                if (StatusAfter(item) == "review" && MarkDone(item, finished))
+                // v1.6: a move to "waiting for the OK" can be undone for 5 minutes ("Done · Undo"), and so can the
+                // member's part of a team task that others still work on (DECISIONS L29). A backend without undo keeps
+                // its words.
+                if (MarkDone(item, finished, StatusAfter(item)))
                 {
                     UndoToast(item.Key);
                 }
@@ -425,7 +426,7 @@ public sealed partial class TrayModel
         if (StatusAfter(item) == "review")
         {
             // The tick that settles it: "Done · Undo" for 3 s (v1.6), on a backend without undo the old words.
-            if (MarkDone(item, ticked))
+            if (MarkDone(item, ticked, "review"))
             {
                 UndoToast(item.Key);
             }

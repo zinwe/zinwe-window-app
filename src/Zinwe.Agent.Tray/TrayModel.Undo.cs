@@ -66,14 +66,24 @@ public sealed partial class TrayModel
     private void UndoToast(int key) =>
         ShowSnack("Done", [("Undo", () => UndoDone(key))], ttl: TimeSpan.FromSeconds(3), dot: true);
 
-    /// <summary>An owner's task just moved to "waiting for the OK" on this PC: its Undo window starts now.</summary>
-    private bool MarkDone(TaskItem before, OutboxReply? queued)
+    /// <summary>
+    /// An owner's task was just finished on this PC: its Undo window starts now. <paramref name="statusAfter"/> = the
+    /// status with the queued done applied: "review" (it waits for the OK), or still at work when the member finished
+    /// only their part of a team task (DECISIONS L29: "Undo m:ss" for that "finished" too). False: no Undo (a backend
+    /// without undo, or the task is closed): the caller keeps the old words.
+    /// </summary>
+    private bool MarkDone(TaskItem before, OutboxReply? queued, string? statusAfter)
     {
-        if (before.Own || queued is null || before.Task.Rev is null)
+        if (before.Own || queued is null || before.Task.Rev is null || statusAfter is null)
         {
             return false; // a backend without undo: the old words, no Undo
         }
-        _undo.Done(before.Task.Id, queued.Id, before.Task);
+        var part = statusAfter != "review";
+        if (!UndoWindows.Fits(statusAfter, part))
+        {
+            return false; // approved or cancelled meanwhile: nothing the server would undo
+        }
+        _undo.Done(before.Task.Id, queued.Id, before.Task, part);
         return true;
     }
 
@@ -212,7 +222,7 @@ public sealed partial class TrayModel
                 _takenBack.Remove(id); // too late to undo, or the task left the list
                 continue;
             }
-            if (task.Rev is null || TeamTaskEngine.StatusOf(task) != "review" || task.MyUndo is not { SecondsLeft: > 0, Action: "done" } late)
+            if (task.Rev is null || task.MyUndo is not { SecondsLeft: > 0 } late || !UndoWindows.ServerFits(task, late))
             {
                 continue; // the done is not there (yet). (Any new action on the task drops the entry: Act, ActRemote.)
             }

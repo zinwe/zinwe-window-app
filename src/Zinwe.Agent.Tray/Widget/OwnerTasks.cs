@@ -271,6 +271,10 @@ public static class OwnerTasks
                     status = "progress";
                     t = t with { People = Mark(t.People, "progress") };
                 }
+                else if (MeId is { } undoer && t.People?.FirstOrDefault(p => p.MemberId == undoer) is { State: "done" })
+                {
+                    t = t with { People = Mark(t.People, "progress") }; // L29: their finished part, open again
+                }
                 t = t with { MyUndo = null };
                 break;
             // A "done" on a team task is the server's "finish" (work_tasks: action in ("finish", "done")): this member's
