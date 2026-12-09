@@ -48,6 +48,52 @@ public sealed class LinkPreviewTests
     public void Only_plain_web_addresses_are_ever_asked_about(string? url, bool asked) =>
         Assert.Equal(asked, LinkPreviews.IsPreviewable(url));
 
+    [Theory]
+    [InlineData("http://localhost/admin")]
+    [InlineData("http://127.0.0.1:8000/x")]
+    [InlineData("http://10.0.0.5/a")]
+    [InlineData("http://172.16.4.2/")]
+    [InlineData("http://172.31.255.1/")]
+    [InlineData("http://192.168.1.1/router")]
+    [InlineData("http://169.254.169.254/latest/meta-data")]
+    [InlineData("http://100.64.0.1/")]
+    [InlineData("http://0.0.0.0/")]
+    [InlineData("http://[::1]/")]
+    [InlineData("http://[fe80::1]/")]
+    [InlineData("http://[fd00::1]/")]
+    [InlineData("http://[::ffff:192.168.1.1]/")]
+    [InlineData("http://payroll/?token=abc")]
+    [InlineData("http://payroll.corp/report")]
+    [InlineData("https://nas.local/share")]
+    [InlineData("https://wiki.internal/page")]
+    [InlineData("https://printer.lan/")]
+    [InlineData("https://hr.intranet/x")]
+    [InlineData("https://router.home/")]
+    [InlineData("https://box.localdomain/")]
+    public void Addresses_of_this_pc_or_the_office_network_never_leave_the_pc(string url) =>
+        Assert.False(LinkPreviews.IsPreviewable(url));
+
+    [Theory]
+    [InlineData("https://example.com/cb?token=abc", false)]
+    [InlineData("https://example.com/?access_token=x&y=1", false)]
+    [InlineData("https://example.com/app#access_token=x", false)]
+    [InlineData("https://example.com/cb?code=4/0AX", false)]
+    [InlineData("https://x.io/?api_key=1", false)]
+    [InlineData("https://x.io/?apiKey=1", false)]
+    [InlineData("https://x.io/reset?password=hunter2", false)]
+    [InlineData("https://bucket.s3.amazonaws.com/f.pdf?X-Amz-Signature=aa&X-Amz-Credential=bb", false)]
+    [InlineData("https://x.io/?sig=abc", false)]
+    [InlineData("https://x.io/?sessionid=abc", false)]
+    [InlineData("https://example.com/?q=token", true)] // a value, not a name
+    [InlineData("https://example.com/?page=2&sort=new", true)]
+    [InlineData("https://example.com/docs#section-2", true)]
+    [InlineData("https://example.com/?token=", true)] // nothing in it
+    [InlineData("https://8.8.8.8/", true)]
+    [InlineData("https://[2606:4700:4700::1111]/", true)]
+    [InlineData("https://www.bücher.example/a", true)]
+    public void An_address_with_a_secret_in_its_query_is_never_asked_about(string url, bool asked) =>
+        Assert.Equal(asked, LinkPreviews.IsPreviewable(url));
+
     [Fact]
     public void A_very_long_address_is_never_asked_about() =>
         Assert.False(LinkPreviews.IsPreviewable("https://example.com/" + new string('a', LinkPreviews.MaxUrlLength)));
@@ -92,6 +138,62 @@ public sealed class LinkPreviewTests
         var huge = $$"""{"title": "T", "site": "s", "pad": "{{new string('x', BackendClient.MaxPreviewBytes)}}"}""";
         _backend.Respond = _ => FakeBackend.Json(HttpStatusCode.OK, huge);
         Assert.Null(await _backend.Client().GetLinkPreviewAsync("tok", Url, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task An_answer_without_a_length_is_read_no_further_than_the_cap()
+    {
+        var endless = new CountingStream(BackendClient.MaxPreviewBytes * 16);
+        _backend.Respond = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(endless) };
+        Assert.Null(await _backend.Client().GetLinkPreviewAsync("tok", Url, CancellationToken.None));
+        Assert.True(endless.Consumed <= BackendClient.MaxPreviewBytes + 1, $"{endless.Consumed} bytes read");
+
+        var body = """{"title": "Lumen launch checklist", "site": "lumen.in"}"""u8.ToArray();
+        _backend.Respond = _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(new CountingStream(body)) };
+        Assert.Equal(new LinkPreview("Lumen launch checklist", "lumen.in"), await _backend.Client().GetLinkPreviewAsync("tok", Url, CancellationToken.None));
+    }
+
+    /// <summary>A body with no length (not seekable), handed out in small pieces, counting what was read.</summary>
+    private sealed class CountingStream : Stream
+    {
+        private readonly byte[]? _bytes;
+        private readonly long _length;
+        private long _at;
+
+        public CountingStream(long length) => _length = length;
+
+        public CountingStream(byte[] bytes)
+        {
+            _bytes = bytes;
+            _length = bytes.Length;
+        }
+
+        public long Consumed => _at;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _at; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            var n = (int)Math.Min(Math.Min(count, 4096), _length - _at);
+            for (var i = 0; i < n; i++)
+            {
+                buffer[offset + i] = _bytes is null ? (byte)'x' : _bytes[_at + i];
+            }
+            _at += n;
+            return n;
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     // ---- The service's cache ---------------------------------------------------------------------------------------

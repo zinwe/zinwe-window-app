@@ -189,7 +189,8 @@ public sealed partial class BackendClient
     /// v1.7 (CHAT-03) · GET /api/chat/preview/?url= (D9, SSRF-guarded on the server): a 200 with a title and a site is the
     /// card; any other answer (404, 401/403 from a backend whose route doesn't take this PC's token, the route not built
     /// yet) is null = no card. Unlike the other device calls a 401 here never means "removed": the route is optional.
-    /// 429 and 5xx throw <see cref="HttpRequestException"/> (asked again later), like a network failure.
+    /// 429 and 5xx throw <see cref="HttpRequestException"/> (asked again later), like a network failure. An answer over
+    /// <see cref="MaxPreviewBytes"/> is no card, and is never read further than one byte past that.
     /// </summary>
     public async Task<LinkPreview?> GetLinkPreviewAsync(string deviceToken, string url, CancellationToken ct)
     {
@@ -205,8 +206,16 @@ public sealed partial class BackendClient
         {
             return null;
         }
-        var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-        return bytes.Length > MaxPreviewBytes ? null : LinkPreviews.Parse(System.Text.Encoding.UTF8.GetString(bytes));
+        // Read at most one byte past the cap (an answer without a length, chunked, is never read whole into memory).
+        await using var stream = await response.Content.ReadAsStreamAsync(ct);
+        var buffer = new byte[MaxPreviewBytes + 1];
+        var total = 0;
+        int read;
+        while (total < buffer.Length && (read = await stream.ReadAsync(buffer.AsMemory(total), ct)) > 0)
+        {
+            total += read;
+        }
+        return total > MaxPreviewBytes ? null : LinkPreviews.Parse(System.Text.Encoding.UTF8.GetString(buffer, 0, total));
     }
 
     /// <summary>A write on one conversation's own route: a 404 there means that conversation was deleted (v1.4.1).</summary>

@@ -29,14 +29,87 @@ public static class LinkPreviews
 
     /// <summary>
     /// Only an absolute http or https address, without a user name or password in it, and not too long. Everything else
-    /// (mailto:, file:, a typo) never leaves the PC.
+    /// (mailto:, file:, a typo) never leaves the PC. Nor does an address that names this PC or the office network (the
+    /// server can't fetch it anyway, and its query would land in the server's logs): an IP address that is loopback,
+    /// private, link-local, shared (100.64/10) or unspecified; a host with no dot ("payroll", "localhost"); a host under
+    /// an intranet name (.local, .internal, .corp, .lan, .home, .intranet, .localdomain, .localhost, .arpa). Nor an address
+    /// whose query or fragment carries a token-like value (token, key, secret, password, signature, session, code, …).
     /// </summary>
     public static bool IsPreviewable(string? url) =>
         url is { Length: > 0 and <= MaxUrlLength }
         && Uri.TryCreate(url, UriKind.Absolute, out var uri)
         && (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp)
         && uri.UserInfo.Length == 0
-        && uri.Host.Length > 0;
+        && uri.Host.Length > 0
+        && IsPublicHost(uri)
+        && !HasSecretParameter(uri.Query)
+        && !HasSecretParameter(uri.Fragment);
+
+    private static readonly string[] IntranetSuffixes =
+        [".local", ".localhost", ".internal", ".intranet", ".corp", ".lan", ".home", ".localdomain", ".arpa", ".private"];
+
+    private static bool IsPublicHost(Uri uri)
+    {
+        if (uri.HostNameType is UriHostNameType.IPv4 or UriHostNameType.IPv6)
+        {
+            return System.Net.IPAddress.TryParse(uri.DnsSafeHost, out var ip) && IsPublicAddress(ip);
+        }
+        var host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
+        return host.Contains('.', StringComparison.Ordinal)
+            && !IntranetSuffixes.Any(s => host.EndsWith(s, StringComparison.Ordinal));
+    }
+
+    /// <summary>False for loopback, private, link-local, shared (CGNAT), unspecified, multicast and unique-local addresses.</summary>
+    internal static bool IsPublicAddress(System.Net.IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6)
+        {
+            ip = ip.MapToIPv4();
+        }
+        if (System.Net.IPAddress.IsLoopback(ip))
+        {
+            return false;
+        }
+        if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            var b = ip.GetAddressBytes();
+            return !(b[0] is 0 or 10 or 127 || b[0] >= 224
+                || (b[0] == 169 && b[1] == 254)
+                || (b[0] == 172 && b[1] is >= 16 and <= 31)
+                || (b[0] == 192 && b[1] == 168)
+                || (b[0] == 100 && b[1] is >= 64 and <= 127));
+        }
+        var v6 = ip.GetAddressBytes();
+        return !(ip.Equals(System.Net.IPAddress.IPv6None) || ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal || ip.IsIPv6Multicast
+            || (v6[0] & 0xFE) == 0xFC); // fc00::/7 unique local
+    }
+
+    private static readonly string[] SecretWords = ["token", "secret", "password", "passwd", "signature", "apikey", "api_key", "session", "credential"];
+    private static readonly string[] SecretNames = ["key", "sig", "sid", "code", "auth", "otp", "pwd", "pass", "jwt"];
+
+    /// <summary>A query or fragment ("?a=1&amp;token=…", "#access_token=…") with a parameter whose name looks like a secret.</summary>
+    internal static bool HasSecretParameter(string part)
+    {
+        if (part.Length <= 1)
+        {
+            return false;
+        }
+        foreach (var pair in part[1..].Split('&', ';'))
+        {
+            var eq = pair.IndexOf('=', StringComparison.Ordinal);
+            if (eq <= 0 || eq == pair.Length - 1)
+            {
+                continue; // no value: nothing to leak
+            }
+            var name = Uri.UnescapeDataString(pair[..eq]).Trim().ToLowerInvariant();
+            if (SecretNames.Contains(name) || SecretWords.Any(w => name.Contains(w, StringComparison.Ordinal))
+                || name.StartsWith("x-amz-", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>
     /// The backend's 200 body → a card, or null when it lacks a title or a site. Title cut to 200 and site to 120
