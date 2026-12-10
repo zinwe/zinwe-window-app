@@ -96,6 +96,47 @@ public sealed class NotificationWriterTests : IDisposable
         Assert.False(_writer.AllReadLocally([1, 3])); // 3 never reached the widget
     }
 
+    // ---- v1.7 · core C45: a hard-deleted admin card leaves; an edited line takes its new text --------------------
+
+    private List<string?> Ids() => [.. Read().GetProperty("Items").EnumerateArray().Select(i => i.GetProperty("Id").GetString())];
+
+    [Fact]
+    public void A_line_the_server_no_longer_lists_inside_the_time_it_covers_is_dropped()
+    {
+        _writer.MergeChat([Msg(1, "Old"), Msg(2, "Task card"), Msg(3, "Hello"), Msg(4, "Newest")]);
+        _writer.AddNotices([new AgentMessage(-5, "USB copy blocked", null, "warning", new DateTimeOffset(2026, 10, 10, 3, 30, 0, TimeSpan.Zero))]);
+
+        // The undone approve's card (2) was hard-deleted; the feed's window now starts at 1 (older lines beyond it stay).
+        _writer.MergeChat([Msg(4, "Newest"), Msg(3, "Hello"), Msg(1, "Old")]);
+        Assert.Equal(["-5", "1", "3", "4"], Ids().Order(StringComparer.Ordinal));
+
+        // A window that no longer reaches line 1 keeps it (the server just didn't send it).
+        _writer.MergeChat([Msg(4, "Newest"), Msg(3, "Hello")]);
+        Assert.Contains("1", Ids());
+        Assert.Contains("-5", Ids()); // notices are never touched
+    }
+
+    [Fact]
+    public void An_edited_line_takes_the_new_text_and_keeps_its_read_flag()
+    {
+        _writer.MergeChat([Msg(1, "A")]);
+        File.WriteAllText(_writer.FilePath, File.ReadAllText(_writer.FilePath).Replace("\"Read\": false", "\"Read\": true"));
+
+        _writer.MergeChat([Msg(1, "A") with { Body = "Edited words" }]);
+
+        var item = Read().GetProperty("Items")[0];
+        Assert.Equal("Edited words", item.GetProperty("Body").GetString());
+        Assert.True(item.GetProperty("Read").GetBoolean());
+    }
+
+    [Fact]
+    public void An_empty_list_drops_nothing()
+    {
+        _writer.MergeChat([Msg(1, "A"), Msg(2, "B")]);
+        _writer.MergeChat([]); // a plan without chat answers []
+        Assert.Equal(2, Ids().Count);
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_dir))

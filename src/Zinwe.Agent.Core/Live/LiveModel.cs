@@ -136,7 +136,19 @@ public sealed class LiveTimings
 
     /// <summary>1012 (server restart): reconnect within this jitter.</summary>
     public TimeSpan RestartJitter { get; init; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>Network changes closer together than this count once (VPN, Hyper-V and flapping Wi-Fi fire bursts).</summary>
+    public TimeSpan NudgeGap { get; init; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>The cursor file is rewritten at most this often while events stream in (synced, hb, resync and the end of a run always write it).</summary>
+    public TimeSpan StoreGap { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>... or after this many events, whichever comes first.</summary>
+    public int StoreEvery { get; init; } = 50;
 }
+
+/// <summary>A frame over <see cref="ClientLiveSocket.MaxFrameBytes"/>: the socket is dropped, and it counts as a failed open.</summary>
+public sealed class LiveFrameTooBigException(string message) : IOException(message);
 
 /// <summary>§3.13 backoff: 1, 2, 4, 8, 16, 30 s cap, ±30% jitter; 4429 starts at 30 s.</summary>
 public static class LiveBackoff

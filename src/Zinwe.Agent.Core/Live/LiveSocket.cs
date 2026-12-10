@@ -19,7 +19,7 @@ public interface ILiveSocket : IDisposable
     void Abort();
 }
 
-/// <summary><see cref="ClientWebSocket"/> behind <see cref="ILiveSocket"/>. Frames over 1 MB break the socket.</summary>
+/// <summary><see cref="ClientWebSocket"/> behind <see cref="ILiveSocket"/>. Frames over 1 MB break the socket (<see cref="LiveFrameTooBigException"/>).</summary>
 public sealed class ClientLiveSocket : ILiveSocket
 {
     public const int MaxFrameBytes = 1024 * 1024;
@@ -54,7 +54,7 @@ public sealed class ClientLiveSocket : ILiveSocket
             if (whole.Length > MaxFrameBytes)
             {
                 _socket.Abort();
-                throw new WebSocketException("A live frame was too big.");
+                throw new LiveFrameTooBigException("A live frame was too big.");
             }
             if (result.EndOfMessage)
             {

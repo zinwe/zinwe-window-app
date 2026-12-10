@@ -80,7 +80,7 @@ public sealed class LiveDispatcher(TeamChatSync chat, LiveWakes wakes, ILogger<L
                 {
                     chat.ApplyLine(id, message, e.At);
                 }
-                chat.Wake(conversation);
+                chat.Wake(conversation, TeamChatSync.LineListGap);
                 break;
             }
             case "chat.message.deleted":
@@ -90,10 +90,13 @@ public sealed class LiveDispatcher(TeamChatSync chat, LiveWakes wakes, ILogger<L
                 {
                     chat.DeleteLine(id, lineId);
                 }
-                chat.Wake(conversation);
+                chat.Wake(conversation, TeamChatSync.LineListGap);
                 break;
             }
             case "chat.read":
+                // Every reader in a group sends one to everyone: the list and the open thread's ticks follow, paced.
+                chat.Wake(LiveJson.Long(data, "conversation_id"), TeamChatSync.ReadListGap, paceThread: true);
+                break;
             case "chat.conversation.removed":
                 chat.Wake(LiveJson.Long(data, "conversation_id"));
                 break;

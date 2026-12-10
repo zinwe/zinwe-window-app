@@ -45,6 +45,11 @@ public sealed class LiveChannelClient
     private string? _cursor;
     private int _attempt;
     private (DateTimeOffset Server, DateTimeOffset Local)? _serverTime;
+    private DateTimeOffset _softNudgeAt = DateTimeOffset.MinValue;
+    private bool _serverWait; // waiting a time the server asked for (429 / 4429): a network change doesn't cut it
+    private string? _savedCursor;
+    private DateTimeOffset _savedAt = DateTimeOffset.MinValue;
+    private int _unsaved;
 
     public LiveChannelClient(
         ILiveServer server,
@@ -120,17 +125,26 @@ public sealed class LiveChannelClient
     }
 
     /// <summary>
-    /// The network changed (<paramref name="force"/> false: only cuts a wait short while not connected) or the PC woke
-    /// from sleep (<paramref name="force"/> true: drop the connection and reconnect at once, backoff reset).
+    /// The PC woke from sleep (<paramref name="force"/> true: drop the connection and reconnect at once, backoff reset,
+    /// whatever the state, §3.10) or the network changed (<paramref name="force"/> false: only cuts a backoff or a
+    /// connect short while live is down, at most once per <see cref="LiveTimings.NudgeGap"/>). A network change never ends
+    /// an Off / older-backend / 426 / 4409 wait: those ask again on their own timer or on a wake from sleep, so a PC with a
+    /// busy adapter neither asks an old backend for tickets nor kicks the member's other sockets (4409) again and again.
     /// </summary>
     public void Nudge(bool force)
     {
         CancellationTokenSource old;
         lock (_lock)
         {
-            if (!force && _state is LiveState.Synced or LiveState.Polling)
+            if (!force)
             {
-                return;
+                var now = _clock();
+                if (_state is not (LiveState.Down or LiveState.Connecting or LiveState.Idle) || _serverWait
+                    || now - _softNudgeAt < _times.NudgeGap)
+                {
+                    return;
+                }
+                _softNudgeAt = now;
             }
             _attempt = 0;
             _failures.Clear();
@@ -149,6 +163,8 @@ public sealed class LiveChannelClient
         {
             _cursor = null;
             _subject = null;
+            _savedCursor = null;
+            _unsaved = 0;
             _seen.Clear();
             _seenOrder.Clear();
         }
@@ -161,6 +177,7 @@ public sealed class LiveChannelClient
         (_subject, _cursor) = _store.Load();
         lock (_lock)
         {
+            _savedCursor = _cursor;
             _state = LiveState.Connecting; // a new run (another identity) never inherits the last run's stretch
             _downAt = null;
         }
@@ -204,7 +221,7 @@ public sealed class LiveChannelClient
                     continue;
                 case LiveTicketKind.Retry:
                     SetState(LiveState.Down);
-                    await WaitAsync(answer.Wait ?? Backoff(tooMany: true), ct);
+                    await ServerWaitAsync(answer.Wait ?? Backoff(tooMany: true), ct);
                     continue;
                 case LiveTicketKind.Failed:
                     SetState(LiveState.Down);
@@ -284,7 +301,7 @@ public sealed class LiveChannelClient
                 return;
             case 4429:
                 SetState(LiveState.Down);
-                await WaitAsync(end.Wait ?? Backoff(tooMany: true), ct);
+                await ServerWaitAsync(end.Wait ?? Backoff(tooMany: true), ct);
                 return;
             default:
                 SetState(LiveState.Down);
@@ -310,7 +327,7 @@ public sealed class LiveChannelClient
         }
         catch (Exception e) when (IsSocketFault(e, outer))
         {
-            _logger.LogDebug("Live socket open failed: {Error}", e.Message);
+            _logger.LogDebug("Live socket open failed: {Error}", e.GetType().Name);
             socket.Abort();
             return new LiveEnd(ct.IsCancellationRequested ? 0 : 1006, false, TimeSpan.Zero); // 0 = nudged: again at once
         }
@@ -365,7 +382,7 @@ public sealed class LiveChannelClient
                             if (LiveJson.Event(root) is { } e)
                             {
                                 Apply(e);
-                                Store(e.Cursor);
+                                Store(e.Cursor, flush: false);
                             }
                             break;
                         case "synced":
@@ -394,6 +411,14 @@ public sealed class LiveChannelClient
                 }
             }
         }
+        catch (LiveFrameTooBigException)
+        {
+            // Every reconnect from this cursor would meet the same frame: count it as a failed open, so three of them
+            // switch to the long-poll, which moves past it.
+            _logger.LogWarning("A live frame was over the size limit: reconnecting");
+            socket.Abort();
+            return new LiveEnd(1009, false, Up());
+        }
         catch (Exception e) when (IsSocketFault(e, outer))
         {
             socket.Abort();
@@ -401,6 +426,7 @@ public sealed class LiveChannelClient
         }
         finally
         {
+            Flush();
             LeaveSynced();
         }
     }
@@ -433,9 +459,13 @@ public sealed class LiveChannelClient
                 {
                     result = await _server.LivePollAsync(ticket.PollUrl!, current, Cursor, _times.PollWaitSeconds, ct);
                 }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested && !outer.IsCancellationRequested)
+                {
+                    return new LiveEnd(0, true, TimeSpan.Zero); // nudged while the poll was held: start over at once, no backoff
+                }
                 catch (Exception e) when (IsTransport(e, outer))
                 {
-                    _logger.LogDebug("Live poll failed: {Error}", e.Message);
+                    _logger.LogDebug("Live poll failed: {Error}", e.GetType().Name);
                     return new LiveEnd(1006, answered, answered ? _clock() - started : TimeSpan.Zero);
                 }
                 switch (result.Kind)
@@ -481,6 +511,7 @@ public sealed class LiveChannelClient
         }
         finally
         {
+            Flush();
             LeaveSynced();
         }
     }
@@ -505,8 +536,10 @@ public sealed class LiveChannelClient
         }
         catch (Exception ex)
         {
-            // One bad payload must not end the channel: REST picks the change up anyway.
-            _logger.LogWarning("Applying live event {Type} failed: {Error}", e.Type, ex.Message);
+            // One bad payload must not end the channel, and its pull must not be lost (its cursor moves on): every
+            // sync is woken, as on a resync, so REST picks the change up now rather than at the 5-minute pull.
+            _logger.LogWarning("Applying live event {Type} failed: {Error}", e.Type, ex.GetType().Name);
+            SafeResync();
         }
     }
 
@@ -522,25 +555,38 @@ public sealed class LiveChannelClient
         }
     }
 
-    /// <summary>The cursor goes to disk only after the frame was applied (§3.8).</summary>
-    private void Store(string? cursor)
+    /// <summary>
+    /// The cursor goes to disk only after the frame was applied (§3.8). While events stream in (<paramref name="flush"/>
+    /// false) the file is rewritten at most once per <see cref="LiveTimings.StoreGap"/> or <see cref="LiveTimings.StoreEvery"/>
+    /// events, so a 500-row replay is not 500 file replaces; synced, hb, resync, polls and the end of a run always write.
+    /// A crash may replay a second of events: they are harmless again (newer-wins rules, pulls).
+    /// </summary>
+    private void Store(string? cursor, bool flush = true)
     {
-        if (string.IsNullOrEmpty(cursor))
-        {
-            return;
-        }
         string? subject;
+        string? save;
         lock (_lock)
         {
-            if (cursor == _cursor)
+            if (!string.IsNullOrEmpty(cursor) && cursor != _cursor)
+            {
+                _cursor = cursor;
+                _unsaved++;
+            }
+            var now = _clock();
+            if (_cursor is null || _cursor == _savedCursor
+                || (!flush && _unsaved < _times.StoreEvery && now - _savedAt < _times.StoreGap))
             {
                 return;
             }
-            _cursor = cursor;
+            save = _savedCursor = _cursor;
+            _savedAt = now;
+            _unsaved = 0;
             subject = _subject;
         }
-        _store.Save(subject, cursor);
+        _store.Save(subject, save);
     }
+
+    private void Flush() => Store(null);
 
     /// <summary>A new subject (or no stored cursor) starts from the ticket's head.</summary>
     private void TakeSubject(LiveTicket ticket)
@@ -552,6 +598,7 @@ public sealed class LiveChannelClient
             {
                 _subject = subject;
                 _cursor = null;
+                _savedCursor = null;
                 _seen.Clear();
                 _seenOrder.Clear();
             }
@@ -630,6 +677,26 @@ public sealed class LiveChannelClient
         lock (_lock)
         {
             return _nudge.Token;
+        }
+    }
+
+    /// <summary>A wait the server asked for (too many requests): only a wake from sleep cuts it.</summary>
+    private async Task ServerWaitAsync(TimeSpan delay, CancellationToken ct)
+    {
+        lock (_lock)
+        {
+            _serverWait = true;
+        }
+        try
+        {
+            await WaitAsync(delay, ct);
+        }
+        finally
+        {
+            lock (_lock)
+            {
+                _serverWait = false;
+            }
         }
     }
 

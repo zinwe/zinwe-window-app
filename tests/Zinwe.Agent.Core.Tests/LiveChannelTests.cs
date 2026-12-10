@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading.Channels;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Zinwe.Agent.Core.Backend;
 using Zinwe.Agent.Core.Chat;
@@ -51,9 +52,16 @@ internal sealed class FakeLiveSocket : ILiveSocket
         return Task.CompletedTask;
     }
 
+    /// <summary>A frame that stands for one over the 1 MB cap (the real socket throws this).</summary>
+    public const string TooBig = "!too-big";
+
     public async Task<string?> ReceiveAsync(CancellationToken ct)
     {
         var frame = await _frames.Reader.ReadAsync(ct);
+        if (frame == TooBig)
+        {
+            throw new LiveFrameTooBigException("A live frame was too big.");
+        }
         if (frame is null)
         {
             CloseCode = _closeCode;
@@ -258,6 +266,201 @@ public sealed class LiveChannelTests : IDisposable
         await RunAsync(client);
         Assert.Equal(["11", "12"], _sink.Applied);
         Assert.Equal("12", client.Cursor);
+        Assert.Equal(2, _sink.Resyncs); // its pull is not lost: every sync is woken, as on a resync
+        Assert.Equal(("m4", "12"), Store().Load()); // the end of the run writes the cursor
+    }
+
+    // ---- Fix round (wave 4 review) ---------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Events_streaming_in_write_the_cursor_file_at_most_once_a_second_and_synced_always_writes()
+    {
+        var socket = new FakeLiveSocket().Frame("""{"t":"ready","subject":"m4"}""");
+        for (var i = 11; i <= 15; i++)
+        {
+            socket.Frame(Ev(i.ToString(System.Globalization.CultureInfo.InvariantCulture), i.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+        }
+        socket.Frame("""{"t":"synced","cursor":"15","replayed":5}""").Close(1000);
+        _sockets.Enqueue(socket);
+        _server.Tickets.Enqueue(() => Ok());
+        var onDisk = new List<string?>();
+        _sink.OnApply = e =>
+        {
+            onDisk.Add(Store().Load().Cursor);
+            if (e.Id == "14")
+            {
+                _now += TimeSpan.FromSeconds(2);
+            }
+        };
+
+        await RunAsync(Client());
+
+        // 10 = the head, written as the run starts; 11-13 come inside that second and wait; once a second has passed
+        // (during 14), 14 is written; 15 waits again, and `synced` writes it.
+        Assert.Equal(["10", "10", "10", "10", "14"], onDisk);
+        Assert.Equal(("m4", "15"), Store().Load());
+    }
+
+    [Fact]
+    public async Task A_frame_over_the_size_limit_counts_as_a_failed_open_so_the_long_poll_moves_past_it()
+    {
+        _stopAfterWaits = 4;
+        for (var i = 0; i < 3; i++)
+        {
+            _sockets.Enqueue(new FakeLiveSocket().Frame("""{"t":"ready"}""").Frame(FakeLiveSocket.TooBig));
+            _server.Tickets.Enqueue(() => Ok());
+        }
+        _server.Tickets.Enqueue(() => Ok(ticket: "tk-poll"));
+        _server.Polls.Enqueue(new LivePollResult(LivePollKind.Ok, [new LiveEvent("31", "chat.read", _now, default)], "31", "tk-next"));
+        var client = Client();
+
+        await RunAsync(client);
+
+        Assert.Equal("tk-poll", _server.PollCalls[0].Ticket);
+        Assert.Contains("31", _sink.Applied);
+        Assert.Equal([1d, 2, 4], _waits.Take(3).Select(w => w.TotalSeconds));
+    }
+
+    private LiveChannelClient Hanging(ILiveServer? server = null) => new(server ?? _server, () => new FakeLiveSocket(), Store(), _sink, null,
+        Quick, () => _now, (d, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct), () => 0.5);
+
+    private async Task UntilAsync(Func<bool> done)
+    {
+        for (var i = 0; i < 500 && !done(); i++)
+        {
+            await Task.Delay(5);
+        }
+        Assert.True(done());
+    }
+
+    [Theory]
+    [InlineData("unsupported")]
+    [InlineData("off")]
+    [InlineData("4409")]
+    [InlineData("4429")] // the server asked for the wait
+    public async Task A_network_change_never_cuts_an_off_older_backend_or_replaced_wait_but_waking_from_sleep_does(string why)
+    {
+        _server.Tickets.Enqueue(() => why switch
+        {
+            "unsupported" => new LiveTicketResult(LiveTicketKind.Unsupported),
+            "off" => new LiveTicketResult(LiveTicketKind.Off, Reason: "plan"),
+            _ => Ok(),
+        });
+        _sockets.Enqueue(new FakeLiveSocket().Frame("""{"t":"ready"}""").Frame("""{"t":"synced","cursor":"10"}""").Close(why == "4429" ? 4429 : 4409));
+        var client = new LiveChannelClient(_server, () => _sockets.Dequeue(), Store(), _sink, null, Quick, () => _now,
+            (d, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct), () => 0.5);
+        var run = RunAsync(client);
+        await UntilAsync(() => client.State is LiveState.Off or LiveState.Unsupported || (why == "4429" && client.State == LiveState.Down));
+        await Task.Delay(20);
+
+        client.Nudge(force: false); // VPN / Hyper-V adapter churn
+        await Task.Delay(100);
+        Assert.Equal(1, _server.TicketCalls);
+
+        client.Nudge(force: true); // the PC woke up
+        await UntilAsync(() => _server.TicketCalls == 2);
+        _cts.Cancel();
+        await run;
+    }
+
+    [Fact]
+    public async Task Network_changes_cut_a_backoff_short_once_per_10_s()
+    {
+        var client = Hanging();
+        var run = RunAsync(client); // every ticket fails: Down, waiting a backoff
+        await UntilAsync(() => _server.TicketCalls == 1 && client.State == LiveState.Down);
+        await Task.Delay(20);
+
+        client.Nudge(force: false);
+        await UntilAsync(() => _server.TicketCalls == 2);
+        await Task.Delay(20);
+        client.Nudge(force: false); // the same burst
+        await Task.Delay(100);
+        Assert.Equal(2, _server.TicketCalls);
+
+        _now += TimeSpan.FromSeconds(11);
+        client.Nudge(force: false);
+        await UntilAsync(() => _server.TicketCalls == 3);
+        _cts.Cancel();
+        await run;
+    }
+
+    private sealed class HeldPollServer(FakeLiveServer inner) : ILiveServer
+    {
+        public TaskCompletionSource Held { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task<LiveTicketResult> LiveTicketAsync(string deviceToken, CancellationToken ct) => inner.LiveTicketAsync(deviceToken, ct);
+
+        public async Task<LivePollResult> LivePollAsync(Uri pollUrl, string ticket, string? cursor, int waitSeconds, CancellationToken ct)
+        {
+            Held.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return new LivePollResult(LivePollKind.Failed);
+        }
+    }
+
+    [Fact]
+    public async Task A_nudge_while_a_poll_is_held_starts_over_at_once_without_a_backoff_or_a_failure()
+    {
+        _server.Tickets.Enqueue(() => Ok(transport: "poll", ticket: "p1"));
+        _server.Tickets.Enqueue(() =>
+        {
+            _cts.Cancel();
+            return new LiveTicketResult(LiveTicketKind.Failed);
+        });
+        var held = new HeldPollServer(_server);
+        var waits = new List<TimeSpan>();
+        var client = new LiveChannelClient(held, () => new FakeLiveSocket(), Store(), _sink, null, Quick, () => _now,
+            (d, ct) =>
+            {
+                waits.Add(d);
+                return Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            }, () => 0.5);
+        var run = RunAsync(client);
+        await held.Held.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        client.Nudge(force: true);
+        await run;
+
+        Assert.Equal(2, _server.TicketCalls); // straight to a new ticket: no backoff (it would wait for ever here)
+        Assert.Single(waits); // only the failed second ticket's backoff
+    }
+
+    [Fact]
+    public async Task No_log_line_carries_the_ticket_or_the_device_token()
+    {
+        var logs = new ListLoggerFactory();
+        _stopAfterWaits = 5;
+        _sockets.Enqueue(new FakeLiveSocket().Frame("""{"t":"ready"}""").Frame(Ev("11", "11")).Frame("""{"t":"error","code":"bad_room"}""")
+            .Frame("""{"t":"resync","reason":"cursor_too_old","cursor":"500"}""").Close(4401));
+        _server.Tickets.Enqueue(() => Ok(ticket: "v1.ticket-secret-xyz"));
+        _sockets.Enqueue(new FakeLiveSocket { ConnectFails = true });
+        _server.Tickets.Enqueue(() => Ok(ticket: "v1.ticket-secret-xyz"));
+        _server.Tickets.Enqueue(() => Ok(transport: "poll", ticket: "v1.ticket-secret-xyz"));
+        _server.Polls.Enqueue(new LivePollResult(LivePollKind.BadTicket));
+        _sink.OnApply = _ => throw new InvalidOperationException("boom");
+        var client = new LiveChannelClient(_server, () => _sockets.Count > 0 ? _sockets.Dequeue() : new FakeLiveSocket { ConnectFails = true },
+            Store(), _sink, new Logger<LiveChannelClient>(logs), Quick, () => _now,
+            (d, ct) =>
+            {
+                _waits.Add(d);
+                if (_waits.Count >= _stopAfterWaits)
+                {
+                    _cts.Cancel();
+                }
+                return Task.CompletedTask;
+            }, () => 0.5);
+
+        try
+        {
+            await client.RunAsync("device-token-secret-abc", _cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+
+        Assert.NotEmpty(logs.Entries);
+        Assert.DoesNotContain(logs.Entries, e => e.Message.Contains("secret", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -624,6 +827,53 @@ public sealed class LiveDispatchTests : IDisposable
         dispatcher.Apply(Event("2", "chat.message.new", """{"conversation_id": 3, "line_id": 97}""", fetch: true));
         Assert.DoesNotContain(sync.Snapshot.Thread!.Messages!, m => m.Id is 96 or 97);
         Assert.True(sync.Due);
+    }
+
+    [Fact]
+    public async Task Read_marks_and_lines_in_a_known_group_pull_the_list_paced_and_an_unknown_one_at_once()
+    {
+        var sync = await OpenThreadAsync();
+        sync.Relaxed = true; // live is synced: the list and the thread are pulled every 5 minutes, events pull sooner
+        _now += TimeSpan.FromSeconds(16);
+        sync.Focus("conv:3");
+        await sync.SyncAsync("tok", CancellationToken.None); // list + thread pulled now; next ones 5 minutes out
+        var dispatcher = new LiveDispatcher(sync, _wakes);
+        var lists = Calls("/api/devices/chat/");
+        var threads = Calls("/api/devices/chat/3/messages/");
+
+        // Every reader in a busy group sends chat.read to everyone: one list pull per 15 s at most.
+        for (var i = 0; i < 10; i++)
+        {
+            dispatcher.Apply(Event($"r{i}", "chat.read", """{"conversation_id": 3, "member_id": 6, "up_to": 91}"""));
+            _now += TimeSpan.FromSeconds(1);
+            sync.Focus("conv:3");
+            if (sync.Due)
+            {
+                await sync.SyncAsync("tok", CancellationToken.None);
+            }
+        }
+        Assert.Equal(lists, Calls("/api/devices/chat/")); // 10 s in: none yet
+        Assert.InRange(Calls("/api/devices/chat/3/messages/") - threads, 1, 4); // the open thread's ticks: every 3 s at most
+        _now += TimeSpan.FromSeconds(5);
+        sync.Focus("conv:3");
+        Assert.True(sync.Due);
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Equal(lists + 1, Calls("/api/devices/chat/"));
+
+        // A line: the list within 3 s of its last pull.
+        dispatcher.Apply(Event("l1", "chat.message.new", Line(98, "Paced")));
+        Assert.Equal("Paced", sync.Snapshot.Thread!.Messages![^1].Body); // shown at once all the same
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Equal(lists + 1, Calls("/api/devices/chat/"));
+        _now += TimeSpan.FromSeconds(3);
+        sync.Focus("conv:3");
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Equal(lists + 2, Calls("/api/devices/chat/"));
+
+        // A conversation the list doesn't have yet: at once.
+        dispatcher.Apply(Event("u1", "chat.message.new", Line(99, "New group").Replace("\"conversation_id\": 3", "\"conversation_id\": 44", StringComparison.Ordinal)));
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Equal(lists + 3, Calls("/api/devices/chat/"));
     }
 
     [Fact]

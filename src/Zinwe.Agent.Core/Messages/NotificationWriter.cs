@@ -63,7 +63,13 @@ public sealed class NotificationWriter
     /// <summary>False while nobody is signed in: there is no widget to deliver to.</summary>
     public bool HasSignedInUser => _folder.Use(_ => true, false);
 
-    /// <summary>Adds owner↔member chat lines not already in the file. Returns how many were newly added.</summary>
+    /// <summary>
+    /// Adds owner↔member chat lines not already in the file and returns how many were newly added. The list is the
+    /// server's newest lines, so it is also the truth for the time it covers (v1.7, core C45): a line held here inside
+    /// that time that the server no longer has was hard-deleted (the card of an undone approve) and is dropped, and a
+    /// line whose text changed (<c>admin_chat.message.updated</c>) takes the new text. An empty list changes nothing (a
+    /// plan without chat answers []).
+    /// </summary>
     public int MergeChat(IReadOnlyList<AgentMessage> messages) => Merge(messages, ChatKind);
 
     /// <summary>Adds notes from Zinwe's own protection (USB blocked, ...); never shown as chat. Returns how many were added.</summary>
@@ -88,6 +94,24 @@ public sealed class NotificationWriter
         var files = messages.Where(m => m.File is not null).GroupBy(m => m.Id.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.Last().File, StringComparer.Ordinal);
         var nowRead = false;
+        if (kind == ChatKind && messages.Count > 0)
+        {
+            var listed = messages.Select(m => m.Id.ToString(CultureInfo.InvariantCulture)).ToHashSet(StringComparer.Ordinal);
+            var oldest = messages.Min(m => m.CreatedAt);
+            nowRead |= file.Items.RemoveAll(i => IsServerChat(i) && !listed.Contains(i.Id) && i.CreatedAtUtc > oldest) > 0;
+            var texts = messages.GroupBy(m => m.Id.ToString(CultureInfo.InvariantCulture), StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.Last(), StringComparer.Ordinal);
+            for (var i = 0; i < file.Items.Count; i++)
+            {
+                if (IsServerChat(file.Items[i]) && texts.TryGetValue(file.Items[i].Id, out var m)
+                    && (m.Body != file.Items[i].Body || m.Title != file.Items[i].Title))
+                {
+                    file.Items[i] = file.Items[i] with { Body = m.Body, Title = m.Title };
+                    nowRead = true;
+                }
+            }
+            seen = new HashSet<string>(file.Items.Select(i => i.Id), StringComparer.Ordinal);
+        }
         for (var i = 0; i < file.Items.Count; i++)
         {
             if (!file.Items[i].ReadByOwner && readByOwner.Contains(file.Items[i].Id))
@@ -127,6 +151,12 @@ public sealed class NotificationWriter
         }
         return added;
     }
+
+    /// <summary>A line of the admin chat from the server (files before 1.4 carry no Kind: those have positive numeric ids).</summary>
+    private static bool IsServerChat(WidgetNotification item) =>
+        item.Kind is not null
+            ? string.Equals(item.Kind, ChatKind, StringComparison.OrdinalIgnoreCase)
+            : long.TryParse(item.Id, NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0;
 
     /// <summary>
     /// True when every one of <paramref name="messageIds"/> is in the file and the member has opened it in the

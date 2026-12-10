@@ -38,6 +38,13 @@ public sealed class TeamChatSync
     public static readonly TimeSpan NoticeKeep = TimeSpan.FromMinutes(10);
     /// <summary>v1.7 §7.3: the list and the open thread while the live channel delivers events.</summary>
     public static readonly TimeSpan RelaxedEvery = TimeSpan.FromMinutes(5);
+    /// <summary>
+    /// v1.7: a live line (new / edited / deleted) in a conversation the list already has pulls the list at most this often
+    /// (its preview and unread count); the line itself is shown at once from the event.
+    /// </summary>
+    public static readonly TimeSpan LineListGap = TimeSpan.FromSeconds(3);
+    /// <summary>v1.7: a read mark (every reader in a group sends one to everyone) pulls the list at most this often.</summary>
+    public static readonly TimeSpan ReadListGap = TimeSpan.FromSeconds(15);
     private const int LineTimesKeep = 500;
 
     /// <summary>The pseudo focus the tray sends while its day-off sheet is open: the asks are pulled at once.</summary>
@@ -65,7 +72,10 @@ public sealed class TeamChatSync
     private DateTimeOffset _nextLeave = DateTimeOffset.MinValue;
     private (string Key, DateTimeOffset At)? _focus;
     private bool _relaxed;
-    private bool _listWoken, _threadWoken; // a live event arrived while that pull was running: pull again
+    // v1.7: the earliest time a live event asked for the list / open thread (MinValue = at once); kept while that pull
+    // runs, so an event that lands during it is not lost. Null = no event since the pull began.
+    private DateTimeOffset? _listWanted, _threadWanted;
+    private DateTimeOffset _listPulledAt = DateTimeOffset.MinValue, _threadPulledAt = DateTimeOffset.MinValue;
     // v1.7 R2: the envelope `at` of the last live copy applied per line id (a REST copy counts max(at, edited_at)).
     private readonly Dictionary<long, DateTimeOffset> _lineAt = [];
     private readonly Queue<long> _lineOrder = new();
@@ -123,7 +133,14 @@ public sealed class TeamChatSync
         get
         {
             var now = _clock();
-            return HasQueued || now >= _nextList || now >= _nextLeave || (FocusKey(now) is not null && now >= _nextThread);
+            if (HasQueued)
+            {
+                return true;
+            }
+            lock (_lock)
+            {
+                return now >= _nextList || now >= _nextLeave || (FocusKey(now) is not null && now >= _nextThread);
+            }
         }
     }
 
@@ -161,19 +178,27 @@ public sealed class TeamChatSync
 
     private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
 
-    /// <summary>v1.7 · a live event about a conversation (null = any): pull the list now, and that thread if it is open.</summary>
-    public void Wake(long? conversationId)
+    /// <summary>
+    /// v1.7 · a live event about a conversation (null = any): pull the list, and that thread if it is open. With
+    /// <paramref name="gap"/> (a line or a read mark in a conversation the list already has) the list is pulled no
+    /// sooner than <paramref name="gap"/> after the last list pull, so a busy group doesn't pull every second on every PC;
+    /// with <paramref name="paceThread"/> (read marks) the open thread too waits <see cref="FocusEvery"/> after its last
+    /// pull. Without a gap (a new or removed conversation, settings, an unknown conversation) both are pulled at once.
+    /// </summary>
+    public void Wake(long? conversationId, TimeSpan? gap = null, bool paceThread = false)
     {
         lock (_lock)
         {
-            _nextList = DateTimeOffset.MinValue;
-            _listWoken = true;
+            var now = _clock();
+            var known = conversationId is { } id && _conversations.Any(c => c.Id == id);
+            var listAt = gap is { } g && known ? Max(now, _listPulledAt + g) : DateTimeOffset.MinValue;
+            _nextList = Min(_nextList, listAt);
+            _listWanted = _listWanted is { } wanted ? Min(wanted, listAt) : listAt;
             var focus = _focus?.Key;
             if (conversationId is null ? focus?.StartsWith("conv:", StringComparison.Ordinal) == true
                     : focus == ChatKeys.Conversation(conversationId.Value))
             {
-                _nextThread = DateTimeOffset.MinValue;
-                _threadWoken = true;
+                WakeThreadLocked(paceThread && gap is not null && known ? Max(now, _threadPulledAt + FocusEvery) : DateTimeOffset.MinValue);
             }
         }
     }
@@ -185,11 +210,18 @@ public sealed class TeamChatSync
         {
             if (_focus?.Key == ChatKeys.Task(taskId))
             {
-                _nextThread = DateTimeOffset.MinValue;
-                _threadWoken = true;
+                WakeThreadLocked(DateTimeOffset.MinValue);
             }
         }
     }
+
+    private void WakeThreadLocked(DateTimeOffset at)
+    {
+        _nextThread = Min(_nextThread, at);
+        _threadWanted = _threadWanted is { } wanted ? Min(wanted, at) : at;
+    }
+
+    private static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset b) => a > b ? a : b;
 
     /// <summary>
     /// v1.7 · a full line from a live event (<c>chat.message.new</c> / <c>.edited</c>), put into the cached thread so the
@@ -301,23 +333,31 @@ public sealed class TeamChatSync
         }
 
         var now = _clock();
+        DateTimeOffset nextList, nextThread, nextLeave;
+        string? focusKey;
+        lock (_lock)
+        {
+            (nextList, nextThread, nextLeave, focusKey) = (_nextList, _nextThread, _nextLeave, FocusKey(now));
+        }
         try
         {
-            if (now >= _nextList || drained.Chat)
+            if (now >= nextList || drained.Chat)
             {
                 await PullListAsync(deviceToken, now, ct);
             }
-            var isTask = FocusKey(now)?.StartsWith("task:", StringComparison.Ordinal) == true;
-            if (FocusKey(now) is { } key && (now >= _nextThread || drained.Chat) && (isTask || _backendState != TaskBackend.Off))
+            var isTask = focusKey?.StartsWith("task:", StringComparison.Ordinal) == true;
+            if (focusKey is { } key && (now >= nextThread || drained.Chat) && (isTask || _backendState != TaskBackend.Off))
             {
                 lock (_lock)
                 {
-                    _threadWoken = false;
+                    _threadWanted = null;
+                    _threadPulledAt = now;
                 }
                 await PullThreadAsync(deviceToken, key, ct);
                 lock (_lock)
                 {
-                    _nextThread = _threadWoken ? DateTimeOffset.MinValue : _clock() + FocusPace;
+                    var next = _clock() + FocusPace;
+                    _nextThread = _threadWanted is { } wanted ? Min(wanted, next) : next;
                 }
             }
         }
@@ -331,7 +371,7 @@ public sealed class TeamChatSync
         }
         try
         {
-            if (now >= _nextLeave || drained.Leave)
+            if (now >= nextLeave || drained.Leave)
             {
                 await PullLeaveAsync(deviceToken, now, ct);
             }
@@ -339,7 +379,10 @@ public sealed class TeamChatSync
         catch (Exception e) when (IsDeferred(e, ct))
         {
             _logger.LogDebug("Day-off asks sync deferred: {Error}", e.Message);
-            _nextLeave = now + LeaveEvery;
+            lock (_lock)
+            {
+                _nextLeave = now + LeaveEvery;
+            }
         }
         catch (DeviceRejectedException)
         {
@@ -362,6 +405,8 @@ public sealed class TeamChatSync
             _leave = null;
             _backendState = TaskBackend.Unknown;
             _nextList = _nextPeople = _nextThread = _nextLeave = DateTimeOffset.MinValue;
+            _listWanted = _threadWanted = null;
+            _listPulledAt = _threadPulledAt = DateTimeOffset.MinValue;
             _focus = null;
             _lineAt.Clear();
             _lineOrder.Clear();
@@ -373,7 +418,8 @@ public sealed class TeamChatSync
     {
         lock (_lock)
         {
-            _listWoken = false;
+            _listWanted = null;
+            _listPulledAt = now;
         }
         var list = await _backend.GetConversationsAsync(token, ct);
         if (list is null)
@@ -388,8 +434,8 @@ public sealed class TeamChatSync
                 _backendState = TaskBackend.Off;
                 _conversations = [];
                 _people = [];
+                _nextList = _listWanted is { } wanted ? Min(wanted, now + OffRecheck) : now + OffRecheck;
             }
-            _nextList = now + OffRecheck;
             return;
         }
         if (now >= _nextPeople || _backendState != TaskBackend.On)
@@ -419,7 +465,7 @@ public sealed class TeamChatSync
         }
         lock (_lock)
         {
-            _nextList = _listWoken ? DateTimeOffset.MinValue : now + ListPace;
+            _nextList = _listWanted is { } wanted ? Min(wanted, now + ListPace) : now + ListPace;
         }
     }
 
@@ -489,7 +535,10 @@ public sealed class TeamChatSync
         {
             _leave = asks;
         }
-        _nextLeave = now + (asks is null ? OffRecheck : LeaveEvery);
+        lock (_lock)
+        {
+            _nextLeave = now + (asks is null ? OffRecheck : LeaveEvery);
+        }
     }
 
     /// <summary>
