@@ -39,10 +39,13 @@ public sealed record TasksReply(
 /// <param name="MemberId">Whose list it is. Null until the first sync.</param>
 /// <param name="SyncedAt">When the agent last fetched them (after sending what was queued).</param>
 /// <param name="Version">Goes up whenever the list changes; also on the status (<see cref="AgentStatus.TodosVersion"/>).</param>
+/// <param name="TasksApi">v1.7 · TASK-04: On = this backend has <c>/api/tasks/</c>, so new own tasks are private and carry
+/// priority, a due time and details; Off = an older backend (its owner can see every to-do); Unknown = not asked yet.</param>
 public sealed record TodosReply(
     bool Supported = false,
     string Backend = TaskBackend.Unknown,
     IReadOnlyList<DeviceTodo>? Todos = null,
     long? MemberId = null,
     DateTimeOffset? SyncedAt = null,
-    int Version = 0);
+    int Version = 0,
+    string TasksApi = TaskBackend.Unknown);

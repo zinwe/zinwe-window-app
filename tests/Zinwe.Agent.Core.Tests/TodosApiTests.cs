@@ -41,7 +41,8 @@ public sealed class TodosApiTests : IDisposable
     private TodoSync Sync(MessageOutbox outbox, string? dataDir = null) =>
         new(_backend.Client(), outbox, NullLogger<TodoSync>.Instance, dataDir, () => _now);
 
-    private int Calls(string method) => _backend.Requests.Count(r => r.Method.Method == method);
+    // v1.7: the sync also asks /api/tasks/ (TASK-04); these 1.6 tests count the legacy to-do calls only.
+    private int Calls(string method) => _backend.Requests.Count(r => r.Method.Method == method && r.Path.StartsWith(TodosPath, StringComparison.Ordinal));
 
     // ---- BackendClient ---------------------------------------------------------------------------
 
@@ -255,7 +256,8 @@ public sealed class TodosApiTests : IDisposable
 
         await sync.SyncAsync("tok", CancellationToken.None);
 
-        Assert.Equal(["PUT", "DELETE", "GET"], _backend.Requests.Select(r => r.Method.Method));
+        Assert.Equal(["PUT", "DELETE", "GET"], _backend.Requests.Where(r => r.Path.StartsWith(TodosPath, StringComparison.Ordinal))
+            .Select(r => r.Method.Method));
         Assert.Empty(outbox.PendingTodos());
         var s = sync.Snapshot;
         Assert.Equal((true, TaskBackend.On, 7L, _now), (s.Supported, s.Backend, s.MemberId!.Value, s.SyncedAt!.Value));
