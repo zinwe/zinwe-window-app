@@ -76,8 +76,7 @@ public partial class SheetView : UserControl
             Sheet.Cant => ("Can’t do this task", task is null ? ""
                 : $"About “{task.Title}”. Tell {owner} why, in a few words. They can hand it to someone else or reply in Chat."),
             Sheet.Note => ($"Add a note for {owner}", "It stays on the task card."),
-            Sheet.NewTask => (m.Form.EditId is null ? "Add a to-do" : "Edit your to-do",
-                TaskBoard.FormHint(m.TaskList.FirstOrDefault(t => t.Id == m.Form.EditId), m.TodoSharingOn)),
+            Sheet.NewTask => (m.FormWords.Title, m.FormWords.Hint), // v1.7 · TASK-04: New task / Make a task / Edit your task
             Sheet.Photo => ("Your picture", "Optional. It shows on your team card, here and in your header."),
             Sheet.Issue => (m.IssueSheet.Title, m.IssueSheet.Hint),
             Sheet.Support => (SupportMenu.Title, SupportMenu.Hint),
@@ -293,6 +292,7 @@ public partial class SheetView : UserControl
         {
             NtTitle.Text = f.Title;
             NtStep.Text = "";
+            NtDetails.Text = f.Details;
         }
         NtDate.Visibility = Show(f.Due == "date");
         NtDate.DisplayDateStart = DateTime.Today;
@@ -343,7 +343,7 @@ public partial class SheetView : UserControl
             Grid.SetColumn(label, 1);
             row.Children.Add(label);
             var remove = Ui.Button("×", "Z.IconBtn", () => m.SetForm(f with { Steps = [.. f.StepList.Where((_, j) => j != index)] }),
-                $"Remove step {i + 1}");
+                $"Remove checklist item {i + 1}");
             remove.FontSize = 15;
             Grid.SetColumn(remove, 2);
             row.Children.Add(remove);
@@ -351,9 +351,37 @@ public partial class SheetView : UserControl
             box.SetResourceReference(Border.BackgroundProperty, "Z.Bg");
             NtSteps.Children.Add(box);
         }
-        NtCta.Content = f.EditId is null ? "Add to-do" : "Save changes";
+        // v1.7 · TASK-04 (WinAddTodo board): who can see it, Make task's line, Priority, the words of the button and the foot.
+        var words = m.FormWords;
+        NtFor.Visibility = Show(words.Privacy.Length > 0);
+        NtPrivacy.Text = words.Privacy;
+        if (NtLock.Children.Count == 1)
+        {
+            NtLock.Children.Insert(0, Ui.Glyph(LockGlyph, 13, "Z.Muted"));
+        }
+        NtSrc.Visibility = Show(f.Source is not null);
+        NtSrcLine.Text = f.Source?.Line ?? "";
+        NtSrcText.Text = f.Source?.Text ?? "";
+        NtPriority.Children.Clear();
+        foreach (var (high, label) in new[] { (false, "Normal"), (true, "High") })
+        {
+            NtPriority.Children.Add(Ui.Chip(label, f.High == high, () => m.SetForm(m.Form with { Title = NtTitle.Text, High = high })));
+        }
+        NtCta.Content = words.Cta;
         NtCta.IsEnabled = NtTitle.Text.Trim().Length > 0 && !bad;
-        NtNote.Text = $"{m.OwnerFirstStart} can see it, but doesn't need to do anything.";
+        NtNote.Text = words.Foot;
+    }
+
+    /// <summary>The board's lock (24-unit, stroked).</summary>
+    private const string LockGlyph = "M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z";
+
+    private void OnDetailsChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_syncing || Model is not { } m)
+        {
+            return;
+        }
+        m.SetFormQuiet(m.Form with { Details = NtDetails.Text });
     }
 
     /// <summary>About a week out, moved off the weekend to the Monday.</summary>
@@ -442,7 +470,7 @@ public partial class SheetView : UserControl
     {
         if (Model is { } m)
         {
-            m.SetFormQuiet(m.Form with { Title = NtTitle.Text });
+            m.SetFormQuiet(m.Form with { Title = NtTitle.Text, Details = NtDetails.Text });
             m.SaveForm();
         }
     }

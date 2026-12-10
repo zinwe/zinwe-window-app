@@ -108,6 +108,18 @@ internal sealed class BubbleText : Border
     /// </summary>
     internal IReadOnlyList<MenuEntry> MenuEntries() => _lineMenu?.Invoke(this) ?? [CopyEntry(() => CopyNow())];
 
+    // v1.7 · TASK-04: line menus that keep the app's menu look (the admin chat's Copy · Reply · Make task, as the board).
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Delegate, object> AppLooks = [];
+
+    /// <summary>A line menu drawn in the app's look (Z.Menu), as the admin chat's Copy-only menu always was.</summary>
+    internal static Func<BubbleText, IReadOnlyList<MenuEntry>> InAppLook(Func<BubbleText, IReadOnlyList<MenuEntry>> menu)
+    {
+        AppLooks.AddOrUpdate(menu, true);
+        return menu;
+    }
+
+    private bool AppLook => _lineMenu is null || AppLooks.TryGetValue(_lineMenu, out _);
+
     /// <summary>"Copy  Ctrl+C".</summary>
     internal static MenuEntry CopyEntry(Action copy) => new("Copy", copy, "Ctrl+C");
 
@@ -122,7 +134,7 @@ internal sealed class BubbleText : Border
     {
         if (_menu is null)
         {
-            _menu = new ContextMenu { Style = _lineMenu is null ? Application.Current?.TryFindResource("Z.Menu") as Style : null };
+            _menu = new ContextMenu { Style = AppLook ? Application.Current?.TryFindResource("Z.Menu") as Style : null };
             if (Box is { } box)
             {
                 box.ContextMenu = _menu;
@@ -144,7 +156,7 @@ internal sealed class BubbleText : Border
         host.SetValue(LentFromProperty, this);
         // Made on the right-button press (as on the words), filled each time it opens.
         host.PreviewMouseRightButtonDown += (_, _) =>
-            host.ContextMenu ??= new ContextMenu { Style = _lineMenu is null ? Application.Current?.TryFindResource("Z.Menu") as Style : null };
+            host.ContextMenu ??= new ContextMenu { Style = AppLook ? Application.Current?.TryFindResource("Z.Menu") as Style : null };
         host.ContextMenuOpening += (_, _) =>
         {
             if (host.ContextMenu is { } menu)

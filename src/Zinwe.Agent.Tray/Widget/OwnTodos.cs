@@ -45,23 +45,46 @@ public static class OwnTodos
 
     public static bool Changed(MemberTask old, MemberTask edited) =>
         old.Title != edited.Title || TaskBoard.When(old).Day != TaskBoard.When(edited).Day || old.DueDate != edited.DueDate
-        || !old.Steps.Select(s => s.Label).SequenceEqual(edited.Steps.Select(s => s.Label));
+        || !old.Steps.Select(s => s.Label).SequenceEqual(edited.Steps.Select(s => s.Label))
+        || old.High != edited.High || old.Details != edited.Details || DueTime(old) != DueTime(edited); // v1.7: these go up too
+
+    /// <summary>v1.7: the due time as the task API has it ("HH:mm" on the due day), or null.</summary>
+    public static string? DueTime(MemberTask t) =>
+        t.DueAt is { } at && (t.DueDate ?? t.DueOn) is { } day && DateOnly.FromDateTime(at.LocalDateTime) == day
+            ? at.LocalDateTime.ToString("HH:mm", System.Globalization.CultureInfo.InvariantCulture) : null;
 
     /// <summary>The server's copy says what this PC's row says (the parts that go up: name, date, steps, done, deleted).</summary>
     public static bool Same(MemberTask t, DeviceTodo d) =>
         t.Title == d.Title && (t.DueDate ?? t.DueOn) == d.DueDate && TaskBoard.Finished(t) == (d.Status == DeviceTodo.Done)
         && (t.DeletedAt is not null) == d.Deleted
-        && t.Steps.Take(MaxSteps).Select(s => (s.Label, s.Done)).SequenceEqual((d.Steps ?? []).Select(s => (s.Title, s.Done)));
+        && t.Steps.Take(MaxSteps).Select(s => (s.Label, s.Done)).SequenceEqual((d.Steps ?? []).Select(s => (s.Title, s.Done)))
+        // v1.7: a server copy from /api/tasks/ also says priority, time and (private tasks) details.
+        && (d.Priority is null || (t.High == (d.Priority == DeviceTodo.High) && DueTime(t) == d.DueTime
+            && (t.OwnerCanRead || d.Note is null || t.Details == d.Note)));
 
-    /// <summary>What goes up: a shared to-do as it stands now. Notes and details stay here.</summary>
-    public static DeviceTodo ToWire(MemberTask t) => new(
-        t.ClientId ?? throw new ArgumentException("Only a shared to-do goes to the server.", nameof(t)),
-        t.Title,
-        t.DueDate ?? t.DueOn,
-        [.. t.Steps.Take(MaxSteps).Select(s => new DeviceTodoStep(s.Label, s.Done))],
-        TaskBoard.Finished(t) ? DeviceTodo.Done : DeviceTodo.Open,
-        UpdatedAt: t.UpdatedAt ?? default,
-        Deleted: t.DeletedAt is not null);
+    /// <summary>
+    /// What goes up: a shared to-do as it stands now. Notes stay here. Before 1.7 (<paramref name="tasksApi"/> false) so
+    /// do the details, the priority and the time. v1.7 · TASK-04: with the task API they go up too (priority, due time,
+    /// and the details of a private task; a task the admin can still read keeps its details here), plus Make task's line.
+    /// </summary>
+    public static DeviceTodo ToWire(MemberTask t, bool tasksApi = false)
+    {
+        var wire = new DeviceTodo(
+            t.ClientId ?? throw new ArgumentException("Only a shared to-do goes to the server.", nameof(t)),
+            t.Title,
+            t.DueDate ?? t.DueOn,
+            [.. t.Steps.Take(MaxSteps).Select(s => new DeviceTodoStep(s.Label, s.Done))],
+            TaskBoard.Finished(t) ? DeviceTodo.Done : DeviceTodo.Open,
+            UpdatedAt: t.UpdatedAt ?? default,
+            Deleted: t.DeletedAt is not null);
+        return tasksApi
+            ? wire with
+            {
+                Priority = t.High ? DeviceTodo.High : DeviceTodo.Normal, DueTime = DueTime(t),
+                Note = t.OwnerCanRead ? null : t.Details.Trim(), SourceKind = t.SourceKind, SourceId = t.SourceId,
+            }
+            : wire;
+    }
 
     /// <summary>The label and group for a due day.</summary>
     public static (string Label, DueKey Key) DueOf(DateOnly? due, DateOnly today)
@@ -107,12 +130,34 @@ public static class OwnTodos
         {
             Title = d.Title, Due = due, DueKey = key, DueDate = d.DueDate, DueOn = d.DueDate, Steps = steps, Status = status,
             UpdatedAt = d.UpdatedAt, SyncedAt = d.UpdatedAt, SyncedFor = member, DeletedAt = null, Queued = false,
-            // The time of day stays on this PC (the server keeps dates only): kept while the day is the same.
+            // Before 1.7 the time of day stays on this PC (the server keeps dates only): kept while the day is the same.
             DueAt = t.DueAt is { } dueAt && DateOnly.FromDateTime(dueAt.LocalDateTime) == d.DueDate ? dueAt : null,
             DoneAt = status == MemberTaskStatus.Done || keepDone ? t.DoneAt ?? d.UpdatedAt : null,
         };
+        applied = Extras(applied, d);
         // Kept done over a newer "open": a change of ours again, stamped after the server's, so it goes up.
         return keepDone ? applied with { UpdatedAt = Stamp(now, d.UpdatedAt) } : applied;
+    }
+
+    /// <summary>
+    /// v1.7 · TASK-04: the task API's parts of the server copy (priority, the time, a private task's details, the
+    /// visibility). A copy without them (a backend older than 1.7) leaves this PC's values alone.
+    /// </summary>
+    private static MemberTask Extras(MemberTask t, DeviceTodo d)
+    {
+        t = t with { Visibility = d.Visibility ?? t.Visibility };
+        if (d.Priority is null)
+        {
+            return t;
+        }
+        return t with
+        {
+            High = d.Priority == DeviceTodo.High,
+            DueAt = d.DueDate is { } day && TimeOnly.TryParseExact(d.DueTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.None, out var time)
+                ? new DateTimeOffset(day.ToDateTime(time, DateTimeKind.Local)) : null,
+            Details = t.OwnerCanRead || d.Note is null ? t.Details : d.Note,
+        };
     }
 
     /// <summary>
@@ -180,7 +225,12 @@ public static class OwnTodos
             }
             else if (d.UpdatedAt == at && t.DeletedAt is null && t.SyncedAt != at)
             {
-                rows[i] = t with { SyncedAt = at, Queued = false };
+                rows[i] = Extras(t with { SyncedAt = at, Queued = false }, d);
+            }
+            else if (d.UpdatedAt == at && t.DeletedAt is null && !Dirty(t))
+            {
+                // v1.7: priority, time or details changed elsewhere (the task API keeps the member's clock as it was).
+                rows[i] = Extras(t, d);
             }
         }
         return rows;

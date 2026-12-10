@@ -342,7 +342,8 @@ public sealed class BubbleTextTests(ITestOutputHelper output)
 
             // Inside the bubble: Copy (the selection), then the line's own items.
             var bubble = BubbleText.Build("Hello there", [], 13.5, b => TeamThreadView.LineMenu(model, Line(96, false), b));
-            Assert.Equal(["Copy", "Reply", "Report this message"], bubble.MenuEntries().Select(e => e.Label));
+            // v1.7 (TASK-04): Make task after Reply, as on the WinChat board.
+            Assert.Equal(["Copy", "Reply", "Make task", "Report this message"], bubble.MenuEntries().Select(e => e.Label));
             Assert.Equal("Ctrl+C", bubble.MenuEntries()[0].Gesture);
         });
     }

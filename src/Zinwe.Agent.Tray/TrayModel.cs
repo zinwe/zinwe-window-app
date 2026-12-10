@@ -36,8 +36,11 @@ public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)
     TimeSpan? Ttl = null, bool Dot = false);
 
 /// <summary>The "Add a task for yourself" / "Edit your task" form.</summary>
+/// <param name="High">v1.7 · TASK-04: the Priority choice (Normal / High).</param>
+/// <param name="Details">v1.7: the sheet's Details (≤ 1000).</param>
+/// <param name="Source">v1.7: Make task's chat line (null for Add).</param>
 public sealed record NewTaskForm(string Title = "", string Due = "today", DateOnly? Date = null, IReadOnlyList<string>? Steps = null, int? EditId = null,
-    TimeOnly? Time = null)
+    TimeOnly? Time = null, bool High = false, string Details = "", MakeTaskSource? Source = null)
 {
     public IReadOnlyList<string> StepList => Steps ?? [];
 }
@@ -628,7 +631,8 @@ public sealed partial class TrayModel : IDisposable
         }
         try
         {
-            if (_outbox.ReplaceTodo(OwnTodos.ToWire(t)) is not null)
+            // v1.7 · TASK-04: priority, time, details and Make task's line go too, unless the service found an older backend.
+            if (_outbox.ReplaceTodo(OwnTodos.ToWire(t, tasksApi: _todos?.TasksApi != TaskBackend.Off)) is not null)
             {
                 _handed[t.ClientId] = at;
             }
@@ -1829,7 +1833,7 @@ public sealed partial class TrayModel : IDisposable
                 _ when day is not null => "date",
                 _ => "later",
             }, edit.DueDate ?? day, [.. edit.Steps.Select(s => s.Label)], edit.Id,
-            TaskBoard.When(edit).At is { } at ? TimeOnly.FromDateTime(at.LocalDateTime) : null);
+            TaskBoard.When(edit).At is { } at ? TimeOnly.FromDateTime(at.LocalDateTime) : null, edit.High, edit.Details);
         Snack = null;
         Sheet = Sheet.NewTask;
         Raise();
@@ -1868,7 +1872,7 @@ public sealed partial class TrayModel : IDisposable
             var edited = old with
             {
                 Title = title, Due = due, DueKey = key, DueDate = date, DueOn = on, Queued = Offline || old.Queued,
-                DueAt = dueAt,
+                DueAt = dueAt, High = f.High, Details = Clip(f.Details, 1000),
                 Steps = [.. f.StepList.Select(l => new TaskStep(l, old.Steps.FirstOrDefault(s => s.Label == l)?.Done ?? false))],
             };
             if (old.ClientId is null || OwnTodos.Changed(old, edited) || old.DueAt != edited.DueAt)
@@ -1885,6 +1889,7 @@ public sealed partial class TrayModel : IDisposable
         {
             Id = next, Title = title, Due = due, DueKey = key, DueDate = date, DueOn = on, DueAt = dueAt, Mine = true, Status = MemberTaskStatus.New,
             SentAt = Now, Steps = [.. f.StepList.Select(l => new TaskStep(l, false))],
+            High = f.High, Details = Clip(f.Details, 1000), SourceKind = f.Source?.Kind, SourceId = f.Source?.Id, // v1.7 · TASK-04
         };
         SaveOwn(TodoSharingOn ? OwnTodos.Share(added, _todos?.MemberId) : added);
         if (!TaskBoard.InView(added, View, Now, null, Filter))
@@ -1898,6 +1903,12 @@ public sealed partial class TrayModel : IDisposable
     }
 
     private static DateOnly NextFriday(DateOnly today) => TaskBoard.FormDay("later", null, today);
+
+    private static string Clip(string? text, int max)
+    {
+        var t = (text ?? "").Trim();
+        return t.Length <= max ? t : t[..max];
+    }
 
     private static (string, DueKey, DateOnly?, DateOnly) DateDue(DateOnly date, DateOnly today)
     {

@@ -700,7 +700,7 @@ public sealed class TeamThreadView : UserControl
 
     /// <summary>
     /// The line's right-click menu: Copy (v1.6, CHAT-01: the words selected in <paramref name="box"/>, else the whole
-    /// message; not on a deleted or unsent line) · Reply · Edit · Delete (own, 15 min) · Report (someone else's).
+    /// message; not on a deleted or unsent line) · Reply · Make task (v1.7) · Edit · Delete (own, 15 min) · Report (someone else's).
     /// </summary>
     internal static IReadOnlyList<MenuEntry> LineMenu(TrayModel m, TeamLine l, BubbleText? box = null)
     {
@@ -712,6 +712,12 @@ public sealed class TeamThreadView : UserControl
             items.Add(BubbleText.CopyEntry(() => ChatLinks.Copy(box?.CopyText ?? whole)));
         }
         items.Add(new("Reply", () => m.StartTeamReply(msg)));
+        // v1.7 · TASK-04: Make task (the board's line menu: Copy · Reply · Make task), from a line with words.
+        if (m.CanMakeTask && !msg.Deleted && !msg.System && !l.Sending && msg.Id > 0 && LineText(l).Trim().Length > 0)
+        {
+            var words = LineText(l);
+            items.Add(new("Make task", () => m.MakeTaskFromTeam(l, words)));
+        }
         if (l.CanChange)
         {
             if (msg.File is null)

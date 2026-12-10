@@ -568,6 +568,18 @@ public partial class ChatView : UserControl
         static TextBlock Dot() => Ui.Text("·", 12, fg: "Z.Muted").Centered(4);
     }
 
+    /// <summary>
+    /// v1.7 · TASK-04 · an admin chat line's right-click menu, in the app's look (WinChat board): Copy (the selection, else
+    /// the whole message) · Reply · Make task. A line still sending, or not from the server, keeps Copy only.
+    /// </summary>
+    internal static Func<BubbleText, IReadOnlyList<MenuEntry>>? AdminLineMenu(TrayModel m, ThreadRow row) =>
+        !TrayModel.CanMakeTaskOf(row) || !m.CanMakeTask ? null : BubbleText.InAppLook(box =>
+        [
+            BubbleText.CopyEntry(() => box.CopyNow()),
+            new("Reply", () => m.StartReply(row)),
+            new("Make task", () => m.MakeTaskFromAdmin(row)),
+        ]);
+
     private FrameworkElement Bubble(ThreadRow row, TrayModel m)
     {
         var stack = new StackPanel();
@@ -611,7 +623,7 @@ public partial class ChatView : UserControl
         {
             // v1.6 (CHAT-01): selectable words; links, emails and numbers keep opening / copying, each with a Copy button.
             // v1.7 (CHAT-03): their chips, the sign-in code box, the code block and the link card under the words.
-            var text = SmartBubble.Build(row.Text, preview: m.PreviewFor);
+            var text = SmartBubble.Build(row.Text, lineMenu: AdminLineMenu(m, row), preview: m.PreviewFor);
             if (row.File is not null || row.Upload is not null)
             {
                 text.Margin = new Thickness(0, 8, 0, 0);

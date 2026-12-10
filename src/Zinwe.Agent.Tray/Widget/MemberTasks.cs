@@ -97,6 +97,18 @@ public sealed record MemberTask
     public DateTimeOffset? DeletedAt { get; init; }
     /// <summary>When it was ticked (the Done view, "Done today"); null while it's open.</summary>
     public DateTimeOffset? DoneAt { get; init; }
+    /// <summary>
+    /// v1.7 · TASK-04: an own task's visibility on the server: "private" (new: the admin can't see it) or
+    /// "owner_can_read" (moved from a 1.6 to-do: the admin still can). Null = not known yet (treated as private on 1.7).
+    /// </summary>
+    public string? Visibility { get; init; }
+    /// <summary>v1.7 · Make task: the chat line it came from ("chat_line" / "admin_line" and its id), sent when it's made.</summary>
+    public string? SourceKind { get; init; }
+    public long? SourceId { get; init; }
+
+    /// <summary>v1.7: the admin can read this own task (moved from 1.6), so its details stay on this PC.</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool OwnerCanRead => Visibility == Zinwe.Agent.Core.Backend.DeviceTodo.OwnerCanRead;
 }
 
 /// <summary>The Tasks tab's four views (F-16): due by today, coming later, everything open, and what's ticked.</summary>

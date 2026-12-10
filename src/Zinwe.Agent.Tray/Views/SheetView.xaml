@@ -63,8 +63,28 @@
                         <Button x:Name="NoteCta" Style="{StaticResource Z.Btn.Pri}" Content="Save note" Margin="0,10,0,0" Click="OnSaveNote" />
                     </StackPanel>
 
-                    <!-- Add a task for yourself / Edit your task -->
+                    <!-- Add a task for yourself / Edit your task / Make a task (v1.7 · TASK-04, WinAddTodo board) -->
                     <StackPanel x:Name="NewTaskPanel" Margin="0,10,0,0">
+                        <!-- "For  Me" and who can see it (1.7: private; a task moved from 1.6 says the admin can see it) -->
+                        <WrapPanel x:Name="NtFor" Margin="0,0,0,10">
+                            <TextBlock Text="For" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Muted}" VerticalAlignment="Center"
+                                       Margin="0,0,8,0" />
+                            <Border CornerRadius="10" Padding="8,2,8,2" Background="{DynamicResource Z.Fill}" VerticalAlignment="Center">
+                                <TextBlock Text="Me" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink}" />
+                            </Border>
+                            <StackPanel x:Name="NtLock" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                                <TextBlock x:Name="NtPrivacy" FontSize="12" Foreground="{DynamicResource Z.Muted}" VerticalAlignment="Center" Margin="5,0,0,0" />
+                            </StackPanel>
+                        </WrapPanel>
+                        <!-- Make task: the chat line it came from -->
+                        <Border x:Name="NtSrc" CornerRadius="8" Padding="10,8,10,8" Margin="0,0,0,10" BorderThickness="3,0,0,0"
+                                BorderBrush="{DynamicResource Z.Orange}" Background="{DynamicResource Z.Fill}">
+                            <StackPanel>
+                                <TextBlock x:Name="NtSrcLine" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock x:Name="NtSrcText" FontSize="12.5" Foreground="{DynamicResource Z.Ink}" TextWrapping="Wrap" MaxHeight="54"
+                                           TextTrimming="CharacterEllipsis" Margin="0,2,0,0" />
+                            </StackPanel>
+                        </Border>
                         <Label Content="What needs doing" Target="{Binding ElementName=NtTitle}" Padding="0" FontSize="12" FontWeight="SemiBold"
                                Foreground="{DynamicResource Z.Ink2}" />
                         <TextBox x:Name="NtTitle" Style="{StaticResource Z.Input}" Tag="e.g. Update the client tracker" Margin="0,6,0,0" MaxLength="200"
@@ -80,8 +100,18 @@
                         <ToggleButton x:Name="NtTime" Style="{StaticResource Z.FilterBtn}" Margin="0,2,0,0" Click="OnTimeMenu" />
                         <TextBlock x:Name="NtDateHint" FontSize="12" Foreground="{DynamicResource Z.Muted}" Margin="0,2,0,0" TextWrapping="Wrap"
                                    AutomationProperties.LiveSetting="Polite" />
+                        <!-- v1.7: Priority, label left and Normal / High right (one row, as on the board) -->
+                        <Grid Margin="0,12,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock x:Name="NtPriorityLabel" Text="Priority" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}"
+                                       VerticalAlignment="Center" />
+                            <WrapPanel x:Name="NtPriority" Grid.Column="1" AutomationProperties.Name="Priority" />
+                        </Grid>
                         <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}" Margin="0,12,0,0">
-                            <Run Text="Steps " /><Run Text="(optional)" FontWeight="Normal" Foreground="{DynamicResource Z.Muted}" />
+                            <Run Text="Checklist " /><Run Text="(optional)" FontWeight="Normal" Foreground="{DynamicResource Z.Muted}" />
                         </TextBlock>
                         <StackPanel x:Name="NtSteps" Margin="0,4,0,0" />
                         <Grid Margin="0,6,0,0">
@@ -89,11 +119,18 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <TextBox x:Name="NtStep" Style="{StaticResource Z.Input}" Tag="Add a step and press Enter" MaxLength="120"
-                                     AutomationProperties.Name="New step" KeyDown="OnStepKey" TextChanged="OnStepChanged" />
+                            <TextBox x:Name="NtStep" Style="{StaticResource Z.Input}" Tag="Add an item and press Enter" MaxLength="120"
+                                     AutomationProperties.Name="New checklist item" KeyDown="OnStepKey" TextChanged="OnStepChanged" />
                             <Button x:Name="NtAddStep" Grid.Column="1" Style="{StaticResource Z.Btn}" Content="Add" Margin="6,0,0,0" IsEnabled="False"
                                     Click="OnAddStep" />
                         </Grid>
+                        <!-- v1.7: Details (optional), up to 1000 characters -->
+                        <TextBlock x:Name="NtDetailsLabel" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}" Margin="0,12,0,0">
+                            <Run Text="Details " /><Run Text="(optional)" FontWeight="Normal" Foreground="{DynamicResource Z.Muted}" />
+                        </TextBlock>
+                        <TextBox x:Name="NtDetails" Style="{StaticResource Z.Input}" Tag="Anything that helps you do it" Margin="0,6,0,0" MaxLength="1000"
+                                 AcceptsReturn="True" TextWrapping="Wrap" MinHeight="64" MaxHeight="140" VerticalScrollBarVisibility="Auto"
+                                 VerticalContentAlignment="Top" AutomationProperties.Name="Details (optional)" TextChanged="OnDetailsChanged" />
                         <Button x:Name="NtCta" Style="{StaticResource Z.Btn.Pri}" MinHeight="46" Margin="0,12,0,0" Click="OnSaveForm" />
                         <TextBlock x:Name="NtNote" FontSize="12" Foreground="{DynamicResource Z.Muted}" HorizontalAlignment="Center" Margin="0,8,0,0" />
                     </StackPanel>
