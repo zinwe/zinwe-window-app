@@ -336,6 +336,13 @@ public enum TaskActionOutcome
 /// </summary>
 /// <param name="Status">"open" or "done".</param>
 /// <param name="Deleted">Deleted on one of the member's PCs: the others drop it.</param>
+/// <param name="Priority">v1.7 (TASK-04): "normal" / "high". Null = not known (a 1.6 tray's item, or a backend without
+/// <c>/api/tasks/</c>): the server's value is left alone and the tray keeps its own.</param>
+/// <param name="DueTime">v1.7: "HH:mm" in the work zone, with <see cref="DueDate"/>.</param>
+/// <param name="Note">v1.7: the sheet's Details (≤ 1000).</param>
+/// <param name="Visibility">v1.7, server to tray only: "private" (new) or "owner_can_read" (moved from 1.6).</param>
+/// <param name="SourceKind">v1.7, tray to server only, on create: "chat_line" / "admin_line" (Make task).</param>
+/// <param name="SourceId">The line's id for <see cref="SourceKind"/>.</param>
 public sealed record DeviceTodo(
     string ClientId = "",
     string Title = "",
@@ -344,11 +351,49 @@ public sealed record DeviceTodo(
     string Status = DeviceTodo.Open,
     DateTimeOffset? CreatedAt = null,
     DateTimeOffset UpdatedAt = default,
-    bool Deleted = false)
+    bool Deleted = false,
+    string? Priority = null,
+    string? DueTime = null,
+    string? Note = null,
+    string? Visibility = null,
+    string? SourceKind = null,
+    long? SourceId = null)
 {
     public const string Open = "open";
     public const string Done = "done";
+    public const string Normal = "normal";
+    public const string High = "high";
+    public const string Private = "private";
+    public const string OwnerCanRead = "owner_can_read";
 }
+
+/// <summary>v1.7 · TASK-04 · <c>POST /api/tasks/</c> for an own task (contract tasks §6.5): <c>who.me</c>, the to-do's id as <c>client_id</c>.</summary>
+public sealed record TaskCreateRequest(
+    string Title,
+    TaskWho Who,
+    string Note,
+    TaskDue? Due,
+    string Priority,
+    IReadOnlyList<TaskChecklistItem> Checklist,
+    string ClientId,
+    string CreatedVia,
+    TaskSource? Source);
+
+public sealed record TaskWho(bool Me);
+
+/// <summary><c>due</c> = {date, time}; time null = any time that day.</summary>
+public sealed record TaskDue(DateOnly Date, string? Time);
+
+public sealed record TaskChecklistItem(string Title);
+
+/// <summary>Make task: the chat line it came from (<c>chat_line</c> / <c>admin_line</c>).</summary>
+public sealed record TaskSource(string Kind, long? Id);
+
+/// <summary>
+/// v1.7 · <c>PATCH /api/tasks/&lt;id&gt;/</c> with the parts the legacy to-do PUT doesn't carry (priority, due time, note).
+/// <see cref="Due"/> is the whole due (null clears it, as the legacy PUT just did for the date).
+/// </summary>
+public sealed record TaskExtrasPatch(string Note, TaskDue? Due, string Priority);
 
 /// <summary>One step of a <see cref="DeviceTodo"/>.</summary>
 public sealed record DeviceTodoStep(string Title = "", bool Done = false);
@@ -600,6 +645,8 @@ public sealed record EventUploadResponse(int Accepted, int Duplicates);
 [JsonSerializable(typeof(DeviceTodo[]))]
 [JsonSerializable(typeof(DeviceTodoList))]
 [JsonSerializable(typeof(TodoSaveRequest))]
+[JsonSerializable(typeof(TaskCreateRequest))]
+[JsonSerializable(typeof(TaskExtrasPatch))]
 [JsonSerializable(typeof(TodoDeleteRequest))]
 [JsonSerializable(typeof(AvatarPictureRequest))]
 [JsonSerializable(typeof(MetricUploadRequest))]
