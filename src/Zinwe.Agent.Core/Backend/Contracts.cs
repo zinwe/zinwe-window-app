@@ -391,9 +391,12 @@ public sealed record TaskSource(string Kind, long? Id);
 
 /// <summary>
 /// v1.7 · <c>PATCH /api/tasks/&lt;id&gt;/</c> with the parts the legacy to-do PUT doesn't carry (priority, due time, note).
-/// <see cref="Due"/> is the whole due (null clears it, as the legacy PUT just did for the date).
+/// <see cref="Due"/> is the whole due (null clears it, as the legacy PUT just did for the date). <see cref="Note"/> null is
+/// left out of the body (a partial PATCH): the server's details stay as they are. It is null for a task the admin can
+/// read (moved from 1.6) and whenever the server hasn't said the task is private.
 /// </summary>
-public sealed record TaskExtrasPatch(string Note, TaskDue? Due, string Priority);
+public sealed record TaskExtrasPatch(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Note, TaskDue? Due, string Priority);
 
 /// <summary>One step of a <see cref="DeviceTodo"/>.</summary>
 public sealed record DeviceTodoStep(string Title = "", bool Done = false);
