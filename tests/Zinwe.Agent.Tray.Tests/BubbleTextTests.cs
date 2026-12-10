@@ -332,7 +332,11 @@ public sealed class BubbleTextTests(ITestOutputHelper output)
             var store = new NotificationStore();
             using var watcher = new NotificationWatcher(store, TimeSpan.FromMinutes(5));
             using var model = new TrayModel(store, watcher, () => Task.FromResult<string?>(null));
-            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.6.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null);
+            // The member's real tasks (not the Debug build's sample board, which offers no Make task), so the menu is the
+            // same in Debug and Release.
+            using var tasks = new TestTaskFolder();
+            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.6.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null,
+                local: tasks.Source);
             string First(TeamLine l) => TeamThreadView.LineMenu(model, l)[0].Label;
             Assert.Equal("Copy", First(Line(91, mine: true)));
             Assert.Equal("Copy", First(Line(92, mine: false)));

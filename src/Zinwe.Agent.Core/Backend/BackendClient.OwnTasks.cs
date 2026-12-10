@@ -7,7 +7,9 @@ namespace Zinwe.Agent.Core.Backend;
 
 /// <summary>v1.7 · what <c>/api/tasks/</c> holds for one own task beyond the legacy to-do JSON.</summary>
 /// <param name="DueTime">"HH:mm" or null.</param>
-public sealed record OwnTaskExtras(long Id, string ClientId, string Priority, string? DueTime, string Note, string? Visibility, DateOnly? DueDate);
+/// <param name="UpdatedAt">The task's <c>updated_at</c> (the server's clock, at or after its <c>client_updated_at</c>).</param>
+public sealed record OwnTaskExtras(long Id, string ClientId, string Priority, string? DueTime, string Note, string? Visibility, DateOnly? DueDate,
+    DateTimeOffset? UpdatedAt = null);
 
 /// <summary>How a v1.7 own-task call went.</summary>
 public enum OwnTaskOutcome
@@ -29,16 +31,22 @@ public sealed partial class BackendClient
 {
     public const string TasksRoot = "api/tasks/";
 
-    /// <summary>POST /api/tasks/. Throws on network errors, 429 and 5xx so the outbox keeps the to-do.</summary>
-    public async Task<(OwnTaskOutcome Outcome, OwnTaskExtras? Task)> CreateOwnTaskAsync(string deviceToken, TaskCreateRequest request,
-        CancellationToken ct)
+    /// <summary>
+    /// POST /api/tasks/. Throws on network errors, 429 and 5xx (the caller still sends the legacy PUT). <c>Created</c> is
+    /// true on 201 only: a 200 is a <c>client_id</c> the server knew already, and nothing of this body was written.
+    /// </summary>
+    public async Task<(OwnTaskOutcome Outcome, OwnTaskExtras? Task, bool Created)> CreateOwnTaskAsync(string deviceToken,
+        TaskCreateRequest request, CancellationToken ct)
     {
         using var response = await SendAsDeviceAsync(
             HttpMethod.Post, TasksRoot, deviceToken, JsonBody(request, BackendJsonContext.Default.TaskCreateRequest), ct);
-        return await OwnTaskAnswerAsync(response, gone: false, ct);
+        var (outcome, task) = await OwnTaskAnswerAsync(response, gone: false, ct);
+        return (outcome, task, outcome == OwnTaskOutcome.Done && response.StatusCode == HttpStatusCode.Created);
     }
 
-    /// <summary>PATCH /api/tasks/&lt;id&gt;/ with priority, due and note. Same error rules as <see cref="CreateOwnTaskAsync"/>.</summary>
+    /// <summary>
+    /// PATCH /api/tasks/&lt;id&gt;/ with priority, due and (only when set) note. Same error rules as <see cref="CreateOwnTaskAsync"/>.
+    /// </summary>
     public async Task<(OwnTaskOutcome Outcome, OwnTaskExtras? Task)> PatchOwnTaskAsync(string deviceToken, long id, TaskExtrasPatch patch,
         CancellationToken ct)
     {
@@ -48,15 +56,20 @@ public sealed partial class BackendClient
         return await OwnTaskAnswerAsync(response, gone: true, ct);
     }
 
+    /// <summary>Pages of 300 read by <see cref="GetOwnTaskExtrasAsync"/> at most (6000 own tasks).</summary>
+    public const int OwnTaskPages = 20;
+
     /// <summary>
-    /// GET /api/tasks/?scope=personal&amp;status=all (every page, up to 600): the v1.7 parts of each own task, by
-    /// <c>client_id</c>. Null when there is no task API here (403 / 404 / 405).
+    /// GET /api/tasks/?scope=personal&amp;status=all, every page until <c>next_cursor</c> is empty (at most
+    /// <see cref="OwnTaskPages"/>): the v1.7 parts of each own task, by <c>client_id</c>. Every page is read, so an old
+    /// to-do's visibility is known too (a task left out would look private to the tray). Null when there is no task API
+    /// here (403 / 404 / 405). Throws on network errors, 429, 5xx and an unreadable answer.
     /// </summary>
     public async Task<IReadOnlyList<OwnTaskExtras>?> GetOwnTaskExtrasAsync(string deviceToken, CancellationToken ct)
     {
         var all = new List<OwnTaskExtras>();
         string? cursor = null;
-        for (var page = 0; page < 2; page++)
+        for (var page = 0; page < OwnTaskPages; page++)
         {
             var path = TasksRoot + "?scope=personal&status=all&limit=300" + (cursor is null ? "" : "&cursor=" + Uri.EscapeDataString(cursor));
             using var response = await SendAsDeviceAsync(HttpMethod.Get, path, deviceToken, null, ct);
@@ -120,7 +133,7 @@ public sealed partial class BackendClient
             date = DateOnly.TryParse(Live.LiveJson.Text(due, "date"), CultureInfo.InvariantCulture, out var d) ? d : null;
         }
         return new OwnTaskExtras(id, clientId, Live.LiveJson.Text(e, "priority") == DeviceTodo.High ? DeviceTodo.High : DeviceTodo.Normal,
-            time, Live.LiveJson.Text(e, "note") ?? "", Live.LiveJson.Text(e, "visibility"), date);
+            time, Live.LiveJson.Text(e, "note") ?? "", Live.LiveJson.Text(e, "visibility"), date, Live.LiveJson.Time(e, "updated_at"));
     }
 
     private static async Task<JsonDocument?> ReadOwnTaskDocumentAsync(HttpResponseMessage response, CancellationToken ct)

@@ -44,6 +44,11 @@ public sealed partial class TrayModel
         {
             return new AddSheetWords(title, TaskBoard.FormHint(editing, sharingOn), cta, "", $"{ownerStart} can see it, but doesn't need to do anything.");
         }
+        if (editing?.VisibilityUnknown == true)
+        {
+            // The server hasn't said yet who can see it (a 1.6 to-do before its first full sync): no promise either way.
+            return new AddSheetWords(title, "", cta, "", "");
+        }
         return editing?.OwnerCanRead == true
             ? new AddSheetWords(title, "", cta, $"{ownerStart} can see this one", $"It was added before private tasks, so {owner} can still see it.")
             : new AddSheetWords(title, "", cta, "Private. Only you see it.", $"{ownerStart} can’t see your private tasks.");

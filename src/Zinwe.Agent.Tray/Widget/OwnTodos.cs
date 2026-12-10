@@ -60,12 +60,13 @@ public static class OwnTodos
         && t.Steps.Take(MaxSteps).Select(s => (s.Label, s.Done)).SequenceEqual((d.Steps ?? []).Select(s => (s.Title, s.Done)))
         // v1.7: a server copy from /api/tasks/ also says priority, time and (private tasks) details.
         && (d.Priority is null || (t.High == (d.Priority == DeviceTodo.High) && DueTime(t) == d.DueTime
-            && (t.OwnerCanRead || d.Note is null || t.Details == d.Note)));
+            && (t.DetailsStayHere || d.Note is null || t.Details == d.Note)));
 
     /// <summary>
     /// What goes up: a shared to-do as it stands now. Notes stay here. Before 1.7 (<paramref name="tasksApi"/> false) so
     /// do the details, the priority and the time. v1.7 · TASK-04: with the task API they go up too (priority, due time,
-    /// and the details of a private task; a task the admin can still read keeps its details here), plus Make task's line.
+    /// and the details of a private task; a task the admin can still read, or one whose visibility the server hasn't
+    /// given yet, keeps its details here), plus Make task's line.
     /// </summary>
     public static DeviceTodo ToWire(MemberTask t, bool tasksApi = false)
     {
@@ -81,7 +82,7 @@ public static class OwnTodos
             ? wire with
             {
                 Priority = t.High ? DeviceTodo.High : DeviceTodo.Normal, DueTime = DueTime(t),
-                Note = t.OwnerCanRead ? null : t.Details.Trim(), SourceKind = t.SourceKind, SourceId = t.SourceId,
+                Note = t.DetailsStayHere ? null : t.Details.Trim(), SourceKind = t.SourceKind, SourceId = t.SourceId,
             }
             : wire;
     }
@@ -156,7 +157,7 @@ public static class OwnTodos
             DueAt = d.DueDate is { } day && TimeOnly.TryParseExact(d.DueTime, "HH:mm", System.Globalization.CultureInfo.InvariantCulture,
                 System.Globalization.DateTimeStyles.None, out var time)
                 ? new DateTimeOffset(day.ToDateTime(time, DateTimeKind.Local)) : null,
-            Details = t.OwnerCanRead || d.Note is null ? t.Details : d.Note,
+            Details = t.DetailsStayHere || d.Note is null ? t.Details : d.Note,
         };
     }
 

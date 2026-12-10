@@ -28,6 +28,15 @@ public sealed class TodoSync
     /// <summary>v1.7: a backend without <c>/api/tasks/</c> is asked again this often (an upgrade turns it on).</summary>
     public static readonly TimeSpan ApiRecheck = TimeSpan.FromHours(1);
 
+    /// <summary>v1.7: with nothing sent and no live wake, the task API's parts are read again this often (live off: changes from the web or phone).</summary>
+    public static readonly TimeSpan ExtrasEvery = TimeSpan.FromMinutes(5);
+
+    /// <summary>v1.7: after a task API failure (network, 429, 5xx) only the legacy calls run for this long.</summary>
+    public static readonly TimeSpan ApiBackoff = TimeSpan.FromMinutes(1);
+
+    private const int MaxOwedTries = 3;
+    private const int MaxOwnStamps = 2000;
+
     public const string CreatedVia = "windows";
     public const int MaxNote = 1000;
     public const int MaxTitle = 200;
@@ -47,6 +56,12 @@ public sealed class TodoSync
     private string _api = TaskBackend.Unknown;
     private DateTimeOffset _apiCheckedAt = DateTimeOffset.MinValue;
     private Dictionary<string, OwnTaskExtras> _extras = new(StringComparer.Ordinal);
+    private DateTimeOffset _extrasAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _apiRestUntil = DateTimeOffset.MinValue;
+    // Writes that stood whose priority / time / details still have to go by PATCH (create refused, task API failing).
+    private readonly Dictionary<string, (DeviceTodo Todo, int Tries)> _owed = new(StringComparer.Ordinal);
+    // Per client_id: the newest server-clock stamp of this PC's own v1.7 writes (POST 201, PATCH, a re-stamped PUT).
+    private readonly Dictionary<string, DateTimeOffset> _ownStamps = new(StringComparer.Ordinal);
 
     public TodoSync(BackendClient backend, MessageOutbox outbox, ILogger<TodoSync> logger, string? dataDirectory = null,
         Func<DateTimeOffset>? clock = null)
@@ -68,16 +83,21 @@ public sealed class TodoSync
     /// <summary>Goes up on every change of <see cref="Snapshot"/> (0 = nothing synced yet).</summary>
     public int Version => Snapshot.Version;
 
-    public async Task SyncAsync(string deviceToken, CancellationToken ct)
+    /// <summary>
+    /// One round: send what is queued, pull the list, and (v1.7) refresh what <c>/api/tasks/</c> holds when that is
+    /// worth a call: after this PC sent something, on a live <c>task.*</c> wake (<paramref name="woken"/>), while a
+    /// v1.7 part is still owed, or every <see cref="ExtrasEvery"/>. A failing v1.7 call never holds the legacy path up:
+    /// the to-dos still go by PUT, and the v1.7 calls rest for <see cref="ApiBackoff"/>.
+    /// </summary>
+    public async Task SyncAsync(string deviceToken, CancellationToken ct, bool woken = false)
     {
         try
         {
             var now = _clock();
             var asked = false;
-            if (_api == TaskBackend.Unknown || (_api == TaskBackend.Off && now - _apiCheckedAt >= ApiRecheck))
+            if (!ApiResting(now) && (_api == TaskBackend.Unknown || (_api == TaskBackend.Off && now - _apiCheckedAt >= ApiRecheck)))
             {
-                await RefreshExtrasAsync(deviceToken, now, ct); // before sending: a new to-do then knows which way to go
-                asked = true;
+                asked = await TryRefreshExtrasAsync(deviceToken, now, ct); // before sending: a new to-do then knows which way to go
             }
             var (on, sent) = await DrainAsync(deviceToken, now, ct);
             if (!on)
@@ -95,9 +115,14 @@ public sealed class TodoSync
                 TurnOff(now);
                 return;
             }
-            if (_api == TaskBackend.On && (!asked || sent))
+            if (_api == TaskBackend.On && !ApiResting(now)
+                && (sent || (!asked && (woken || _owed.Count > 0 || now - _extrasAt >= ExtrasEvery))))
             {
-                await RefreshExtrasAsync(deviceToken, now, ct);
+                await TryRefreshExtrasAsync(deviceToken, now, ct);
+            }
+            if (_api == TaskBackend.On && _owed.Count > 0 && !ApiResting(now))
+            {
+                await SettleOwedAsync(deviceToken, list.Todos ?? [], now, ct);
             }
             list = list with { Todos = Enrich(list.Todos ?? []) };
             Publish(TaskBackend.On, list.Todos ?? [], list.MemberId, now);
@@ -110,6 +135,33 @@ public sealed class TodoSync
         catch (DeviceRejectedException)
         {
             // The heartbeat owns "removed" (it wipes the identity and calls Clear).
+        }
+    }
+
+    /// <summary>The v1.7 calls failed a moment ago (network, 429, 5xx): only the legacy calls run until then.</summary>
+    private bool ApiResting(DateTimeOffset now) => now < _apiRestUntil;
+
+    private void Rest(DateTimeOffset now, Exception e, string what)
+    {
+        _apiRestUntil = now + ApiBackoff;
+        _logger.LogDebug("The task API failed ({What}): own tasks go the legacy way for a minute. {Error}", what, e.Message);
+    }
+
+    private static bool IsTransient(Exception e, CancellationToken ct) =>
+        e is HttpRequestException or TaskCanceledException or JsonException && !ct.IsCancellationRequested;
+
+    /// <summary><see cref="RefreshExtrasAsync"/>; a failure rests the v1.7 calls and keeps what was known. True when it answered.</summary>
+    private async Task<bool> TryRefreshExtrasAsync(string deviceToken, DateTimeOffset now, CancellationToken ct)
+    {
+        try
+        {
+            await RefreshExtrasAsync(deviceToken, now, ct);
+            return true;
+        }
+        catch (Exception e) when (IsTransient(e, ct))
+        {
+            Rest(now, e, "list");
+            return false;
         }
     }
 
@@ -126,9 +178,11 @@ public sealed class TodoSync
             }
             _api = TaskBackend.Off;
             _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
+            _owed.Clear();
             return;
         }
         _api = TaskBackend.On;
+        _extrasAt = now;
         var map = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
         foreach (var x in extras)
         {
@@ -149,7 +203,11 @@ public sealed class TodoSync
         _offCheckedAt = DateTimeOffset.MinValue;
         _api = TaskBackend.Unknown;
         _apiCheckedAt = DateTimeOffset.MinValue;
+        _apiRestUntil = DateTimeOffset.MinValue;
+        _extrasAt = DateTimeOffset.MinValue;
         _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
+        _owed.Clear();
+        _ownStamps.Clear();
         _outbox.RemoveTodos();
         Publish(TaskBackend.Unknown, [], null, null);
         DeleteCache();
@@ -164,6 +222,7 @@ public sealed class TodoSync
         }
         _outbox.RemoveTodos();
         _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
+        _owed.Clear();
         Publish(TaskBackend.Off, [], null, now);
         DeleteCache();
     }
@@ -176,8 +235,9 @@ public sealed class TodoSync
     /// id as <c>client_id</c>, priority, due time, checklist, details, and the chat line for Make task). The legacy PUT /
     /// DELETE then carries its state as before: on a 1.7 backend it writes the same personal task, last write wins by the
     /// member's clock, so an offline edit never overwrites a newer one. When that write is the one that stands, the parts
-    /// the legacy PUT can't carry (priority, due time, details) follow with <c>PATCH /api/tasks/&lt;id&gt;/</c>. A backend
-    /// older than 1.7 (404) gets the legacy calls only, as in 1.6.
+    /// the legacy PUT can't carry (priority, due time, details) follow with <c>PATCH /api/tasks/&lt;id&gt;/</c>; when they
+    /// can't go now (the create was refused, the task API failed) they are owed and sent after the next list. A backend
+    /// older than 1.7 (404) gets the legacy calls only, as in 1.6. A failing task API never stops the legacy calls.
     /// </summary>
     private async Task<(bool On, bool Sent)> DrainAsync(string deviceToken, DateTimeOffset now, CancellationToken ct)
     {
@@ -197,11 +257,15 @@ public sealed class TodoSync
                     continue;
                 }
                 var v17 = todo.Priority is not null; // a 1.7 tray's item (a 1.6 one leaves the v1.7 parts alone)
-                if (v17 && !todo.Deleted && _api != TaskBackend.Off && !_extras.ContainsKey(todo.ClientId))
+                if (v17)
+                {
+                    _owed.Remove(todo.ClientId); // this newer change carries its own parts
+                }
+                if (v17 && !todo.Deleted && _api != TaskBackend.Off && !ApiResting(now) && !_extras.ContainsKey(todo.ClientId))
                 {
                     await CreateAsync(deviceToken, todo, now, ct);
                 }
-                var (outcome, row) = await _backend.SendTodoRowAsync(deviceToken, todo, ct);
+                var (outcome, row, stamp) = await SendLegacyAsync(deviceToken, todo, ct);
                 if (outcome == TodoWriteOutcome.Off)
                 {
                     return (false, finished.Count > 0);
@@ -210,10 +274,20 @@ public sealed class TodoSync
                 {
                     _logger.LogWarning("The backend refused a to-do; dropping it");
                 }
-                else if (v17 && !todo.Deleted && _api == TaskBackend.On && row == todo.UpdatedAt
-                    && _extras.TryGetValue(todo.ClientId, out var held) && !SameExtras(todo, held))
+                else if (v17 && !todo.Deleted && _api != TaskBackend.Off && row == stamp)
                 {
-                    await PatchAsync(deviceToken, todo, held, ct);
+                    var stood = todo with { UpdatedAt = stamp };
+                    if (_api == TaskBackend.On && !ApiResting(now) && _extras.TryGetValue(todo.ClientId, out var held))
+                    {
+                        if (!SameExtras(stood, held))
+                        {
+                            await TryPatchAsync(deviceToken, stood, held, now, ct);
+                        }
+                    }
+                    else
+                    {
+                        Owe(stood, 0);
+                    }
                 }
                 finished.Add(item.Id); // stored or refused for good: either way, never again
             }
@@ -229,42 +303,166 @@ public sealed class TodoSync
         }
     }
 
+    /// <summary>
+    /// The legacy PUT / DELETE, and its stamp. The server stamps this PC's own v1.7 create and PATCH with ITS clock; on a
+    /// PC whose clock is behind, a later change here would then carry an older stamp and lose to our own earlier write.
+    /// When the copy that beat this one is ours (stamped no later than our last v1.7 write's answer), this change is
+    /// the newer one: it goes again stamped just after that copy. A copy from anyone else still wins as before.
+    /// </summary>
+    private async Task<(TodoWriteOutcome Outcome, DateTimeOffset? Row, DateTimeOffset Stamp)> SendLegacyAsync(
+        string deviceToken, DeviceTodo todo, CancellationToken ct)
+    {
+        var stamp = todo.UpdatedAt;
+        var (outcome, row) = await _backend.SendTodoRowAsync(deviceToken, todo, ct);
+        if (outcome == TodoWriteOutcome.Done && row is { } beaten && beaten > stamp
+            && _ownStamps.TryGetValue(todo.ClientId, out var ours) && beaten <= ours)
+        {
+            stamp = beaten.AddMilliseconds(1);
+            (outcome, row) = await _backend.SendTodoRowAsync(deviceToken, todo with { UpdatedAt = stamp }, ct);
+            if (outcome == TodoWriteOutcome.Done && row == stamp)
+            {
+                MarkOwn(todo.ClientId, stamp);
+            }
+        }
+        return (outcome, row, stamp);
+    }
+
+    /// <summary>This PC wrote the task at (or before) <paramref name="at"/> on the server's clock.</summary>
+    private void MarkOwn(string clientId, DateTimeOffset at)
+    {
+        if (_ownStamps.Count >= MaxOwnStamps && !_ownStamps.ContainsKey(clientId))
+        {
+            _ownStamps.Clear(); // only a guard: a later change then falls back to plain last-write-wins
+        }
+        _ownStamps[clientId] = _ownStamps.TryGetValue(clientId, out var held) && held > at ? held : at;
+    }
+
+    private void Owe(DeviceTodo stood, int tries)
+    {
+        if (tries >= MaxOwedTries)
+        {
+            _owed.Remove(stood.ClientId);
+            _logger.LogDebug("Gave up sending a task's priority, time and details; the next change sends them again");
+            return;
+        }
+        _owed[stood.ClientId] = (stood, tries);
+    }
+
+    /// <summary>
+    /// The v1.7 parts still owed for writes that stood: sent by PATCH once the task is known here. Dropped when a newer
+    /// copy stands on the server (an edit elsewhere, or a later one of ours), or after <see cref="MaxOwedTries"/> rounds.
+    /// </summary>
+    private async Task SettleOwedAsync(string deviceToken, IReadOnlyList<DeviceTodo> list, DateTimeOffset now, CancellationToken ct)
+    {
+        foreach (var (clientId, (todo, tries)) in _owed.ToList())
+        {
+            if (list.FirstOrDefault(d => d.ClientId == clientId) is not { Deleted: false } row || row.UpdatedAt != todo.UpdatedAt)
+            {
+                _owed.Remove(clientId);
+                continue;
+            }
+            if (!_extras.TryGetValue(clientId, out var held))
+            {
+                Owe(todo, tries + 1);
+                continue;
+            }
+            _owed.Remove(clientId);
+            if (!SameExtras(todo, held) && !await TryPatchAsync(deviceToken, todo, held, now, ct, tries + 1))
+            {
+                return; // resting now: the rest waits too
+            }
+        }
+    }
+
     private async Task CreateAsync(string deviceToken, DeviceTodo todo, DateTimeOffset now, CancellationToken ct)
     {
-        var (outcome, task) = await _backend.CreateOwnTaskAsync(deviceToken, CreateRequest(todo), ct);
-        switch (outcome)
+        var request = CreateRequest(todo);
+        try
         {
-            case OwnTaskOutcome.Off:
-                _api = TaskBackend.Off;
-                _apiCheckedAt = now;
-                break;
-            case OwnTaskOutcome.Done:
-                _api = TaskBackend.On;
-                if (task is not null)
-                {
-                    _extras[task.ClientId] = task;
-                }
-                break;
-            default:
-                // A body this backend won't take (a Make task line it can't see, say): the legacy PUT still makes the task.
-                _logger.LogWarning("The backend refused a new task's v1.7 parts; sending it the legacy way");
-                break;
+            var (outcome, task, created) = await _backend.CreateOwnTaskAsync(deviceToken, request, ct);
+            if (outcome == OwnTaskOutcome.Refused && request.Source is not null)
+            {
+                // Make task from a line the server can't find any more (deleted before this PC was back online): the
+                // task is still the member's; it is made without the line.
+                _logger.LogInformation("The backend refused a new task's chat line; making it without the line");
+                (outcome, task, created) = await _backend.CreateOwnTaskAsync(deviceToken, request with { Source = null }, ct);
+            }
+            switch (outcome)
+            {
+                case OwnTaskOutcome.Off:
+                    _api = TaskBackend.Off;
+                    _apiCheckedAt = now;
+                    _owed.Clear();
+                    break;
+                case OwnTaskOutcome.Done:
+                    _api = TaskBackend.On;
+                    if (task is not null)
+                    {
+                        _extras[task.ClientId] = task;
+                        if (created && task.UpdatedAt is { } at)
+                        {
+                            MarkOwn(task.ClientId, at);
+                        }
+                    }
+                    break;
+                default:
+                    // A body this backend won't take: the legacy PUT still makes the task; its v1.7 parts are owed.
+                    _logger.LogWarning("The backend refused a new task's v1.7 parts; sending it the legacy way");
+                    break;
+            }
+        }
+        catch (Exception e) when (IsTransient(e, ct))
+        {
+            Rest(now, e, "create");
+        }
+    }
+
+    /// <summary>PATCH the v1.7 parts. False when the task API failed (it rests, and the parts stay owed).</summary>
+    private async Task<bool> TryPatchAsync(string deviceToken, DeviceTodo todo, OwnTaskExtras held, DateTimeOffset now, CancellationToken ct,
+        int tries = 0)
+    {
+        try
+        {
+            await PatchAsync(deviceToken, todo, held, ct);
+            return true;
+        }
+        catch (Exception e) when (IsTransient(e, ct))
+        {
+            Rest(now, e, "patch");
+            Owe(todo, tries);
+            return false;
         }
     }
 
     private async Task PatchAsync(string deviceToken, DeviceTodo todo, OwnTaskExtras held, CancellationToken ct)
     {
-        var patch = new TaskExtrasPatch(Clip(todo.Note, MaxNote), Due(todo), Priority(todo));
+        var note = NoteFor(todo, held);
+        var patch = new TaskExtrasPatch(note, Due(todo), Priority(todo));
         var (outcome, task) = await _backend.PatchOwnTaskAsync(deviceToken, held.Id, patch, ct);
         if (outcome == OwnTaskOutcome.Done)
         {
-            _extras[todo.ClientId] = task ?? held with { Priority = patch.Priority, Note = patch.Note, DueTime = patch.Due?.Time, DueDate = patch.Due?.Date };
+            _extras[todo.ClientId] = task ?? held with
+            {
+                Priority = patch.Priority, Note = note ?? held.Note, DueTime = patch.Due?.Time, DueDate = patch.Due?.Date,
+            };
+            if (task?.UpdatedAt is { } at)
+            {
+                MarkOwn(todo.ClientId, at); // the PATCH moved the task's stamp to the server's clock
+            }
         }
         else if (outcome == OwnTaskOutcome.Gone)
         {
             _extras.Remove(todo.ClientId);
         }
     }
+
+    /// <summary>
+    /// The details to PATCH, or null to leave the server's alone. Privacy (D3): details go up only to a task the server
+    /// says is <c>private</c>. A moved 1.6 to-do (<c>owner_can_read</c>, the tray sends no details for it) and a task
+    /// whose visibility the server didn't give never get them: the 1.6 app promised details stay on the PC.
+    /// </summary>
+    internal static string? NoteFor(DeviceTodo todo, OwnTaskExtras held) =>
+        todo.Note is not null && held.Visibility == DeviceTodo.Private ? Clip(todo.Note, MaxNote) : null;
 
     internal static TaskCreateRequest CreateRequest(DeviceTodo todo) => new(
         Clip(todo.Title, MaxTitle),
@@ -277,9 +475,9 @@ public sealed class TodoSync
         CreatedVia,
         todo.SourceKind is { Length: > 0 } kind && todo.SourceId is { } id ? new TaskSource(kind, id) : null);
 
-    /// <summary>What the server holds already says what this to-do says (so no PATCH).</summary>
+    /// <summary>What the server holds already says what this to-do says (so no PATCH). Details count only where they may go up.</summary>
     internal static bool SameExtras(DeviceTodo todo, OwnTaskExtras held) =>
-        held.Priority == Priority(todo) && held.Note == Clip(todo.Note, MaxNote)
+        held.Priority == Priority(todo) && (NoteFor(todo, held) is not { } note || held.Note == note)
         && held.DueDate == todo.DueDate && held.DueTime == (todo.DueDate is null ? null : todo.DueTime);
 
     private static DueBody? Due(DeviceTodo todo) => todo.DueDate is { } date ? new DueBody(date, todo.DueTime) : null;

@@ -231,7 +231,8 @@ internal sealed partial class AgentWorker(
                 }
                 if (due || woken.HasFlag(Zinwe.Agent.Core.Live.LiveWake.Todos))
                 {
-                    await todos.SyncAsync(identity.DeviceToken, ct);
+                    // A live task event also re-reads the task API's parts (priority, time, details); otherwise every 5 min.
+                    await todos.SyncAsync(identity.DeviceToken, ct, woken.HasFlag(Zinwe.Agent.Core.Live.LiveWake.Todos));
                 }
                 if (due)
                 {

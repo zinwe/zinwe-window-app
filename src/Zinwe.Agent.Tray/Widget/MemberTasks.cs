@@ -99,7 +99,8 @@ public sealed record MemberTask
     public DateTimeOffset? DoneAt { get; init; }
     /// <summary>
     /// v1.7 · TASK-04: an own task's visibility on the server: "private" (new: the admin can't see it) or
-    /// "owner_can_read" (moved from a 1.6 to-do: the admin still can). Null = not known yet (treated as private on 1.7).
+    /// "owner_can_read" (moved from a 1.6 to-do: the admin still can). Null = not known yet: a task the server already
+    /// has is then treated as readable by the admin (<see cref="DetailsStayHere"/>); a new one will be made private.
     /// </summary>
     public string? Visibility { get; init; }
     /// <summary>v1.7 · Make task: the chat line it came from ("chat_line" / "admin_line" and its id), sent when it's made.</summary>
@@ -109,6 +110,17 @@ public sealed record MemberTask
     /// <summary>v1.7: the admin can read this own task (moved from 1.6), so its details stay on this PC.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
     public bool OwnerCanRead => Visibility == Zinwe.Agent.Core.Backend.DeviceTodo.OwnerCanRead;
+
+    /// <summary>
+    /// v1.7: who can see this shared task on the server isn't known yet: the server has it (it confirmed a copy) but
+    /// hasn't said "private". A 1.6 to-do right after the update is one, and it is readable by the admin.
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool VisibilityUnknown => Visibility is null && ClientId is not null && SyncedAt is not null;
+
+    /// <summary>v1.7: the details stay on this PC: the admin can read the task, or that isn't known yet (never assumed private).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool DetailsStayHere => OwnerCanRead || VisibilityUnknown;
 }
 
 /// <summary>The Tasks tab's four views (F-16): due by today, coming later, everything open, and what's ticked.</summary>

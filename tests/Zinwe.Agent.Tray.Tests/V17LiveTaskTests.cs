@@ -73,7 +73,7 @@ public sealed class V17LiveTaskTests
     [Fact]
     public void With_the_task_api_priority_time_details_and_the_source_go_up()
     {
-        var wire = OwnTodos.ToWire(Shared(), tasksApi: true);
+        var wire = OwnTodos.ToWire(Shared(DeviceTodo.Private), tasksApi: true);
         Assert.Equal((DeviceTodo.High, "16:00", "Use the new template.", "admin_line", 501L),
             (wire.Priority, wire.DueTime, wire.Note, wire.SourceKind, wire.SourceId));
 
@@ -128,6 +128,39 @@ public sealed class V17LiveTaskTests
         var local = Shared(DeviceTodo.OwnerCanRead) with { UpdatedAt = Now.AddMinutes(-5), SyncedAt = Now.AddMinutes(-5) };
         var remote = OwnTodos.ToWire(local, tasksApi: true) with { UpdatedAt = Now, Note = "Server note", Visibility = DeviceTodo.OwnerCanRead };
         Assert.Equal("Use the new template.", OwnTodos.Merge([local], [remote], 7, Now).Single().Details);
+    }
+
+    // ---- Fix round (wave 4 review): a task whose visibility the server hasn't given is never treated as private ----
+
+    [Fact]
+    public void A_synced_task_of_unknown_visibility_keeps_its_details_here_and_the_sheet_promises_nothing()
+    {
+        // A 1.6 to-do right after the update (the server has it, readable by the admin) before its first full sync.
+        var moved = Shared(visibility: null) with { Details = "Kept on the PC since 1.6" };
+        Assert.True(moved.VisibilityUnknown);
+        Assert.Null(OwnTodos.ToWire(moved, tasksApi: true).Note);
+        var words = TrayModel.SheetWords(moved, false, privateTasks: true, sharingOn: true, "Ananya", "Ananya");
+        Assert.Equal(("", ""), (words.Privacy, words.Foot)); // no "Private. Only you see it." until the server says so
+        Assert.Equal(("Edit your task", "Save changes"), (words.Title, words.Cta));
+
+        // A server copy without visibility (the task API didn't list it) never replaces the details here either.
+        var remote = OwnTodos.ToWire(moved, tasksApi: true) with { UpdatedAt = Now.AddMinutes(1), Note = "Server note" };
+        Assert.Equal("Kept on the PC since 1.6", OwnTodos.Merge([moved], [remote], 7, Now).Single().Details);
+
+        // Once the server says private, the details are the server's and go up from then on.
+        var said = remote with { UpdatedAt = Now.AddMinutes(2), Visibility = DeviceTodo.Private };
+        var t = OwnTodos.Merge([moved], [said], 7, Now).Single();
+        Assert.Equal((DeviceTodo.Private, "Server note"), (t.Visibility, t.Details));
+        Assert.Equal("Server note", OwnTodos.ToWire(t, tasksApi: true).Note);
+    }
+
+    [Fact]
+    public void A_new_task_the_server_never_had_is_private_from_the_start()
+    {
+        var fresh = new MemberTask { Id = 9, Title = "New", Mine = true, ClientId = "bbbbbbbb", UpdatedAt = Now, Details = "Only me" };
+        Assert.False(fresh.VisibilityUnknown); // not confirmed by the server yet: it will be made private
+        Assert.Equal("Only me", OwnTodos.ToWire(fresh, tasksApi: true).Note);
+        Assert.Equal("Private. Only you see it.", TrayModel.SheetWords(fresh, false, true, true, "Ananya", "Ananya").Privacy);
     }
 
     [Theory]
@@ -185,7 +218,9 @@ public sealed class V17LiveTaskTests
             var store = new NotificationStore();
             using var watcher = new NotificationWatcher(store, TimeSpan.FromMinutes(5));
             using var model = new TrayModel(store, watcher, () => Task.FromResult<string?>(null));
-            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.7.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null);
+            using var tasks = new TestTaskFolder(); // not the Debug build's sample board (no Make task there)
+            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.7.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null,
+                local: tasks.Source);
 
             var menu = TeamThreadView.LineMenu(model, Line(96));
             Assert.Equal(["Copy", "Reply", "Make task", "Report this message"], menu.Select(e => e.Label));
@@ -221,7 +256,9 @@ public sealed class V17LiveTaskTests
             var store = new NotificationStore();
             using var watcher = new NotificationWatcher(store, TimeSpan.FromMinutes(5));
             using var model = new TrayModel(store, watcher, () => Task.FromResult<string?>(null));
-            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.7.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null);
+            using var tasks = new TestTaskFolder();
+            model.UseForPreview(new AgentStatus(AgentState.Connected, "1.7.0", "PC", 1, Now, null, OwnerName: "Ananya Rao", ChatVersion: 1), null, null,
+                local: tasks.Source);
             model.OpenMakeTask(new MakeTaskSource(MakeTaskSource.AdminLine, 501, "From your chat with Ananya · 1:20 PM", "Q4 hiring plan on Monday"));
             var view = new SheetView { Model = model };
             view.Render();
@@ -240,5 +277,33 @@ public sealed class V17LiveTaskTests
             Assert.Equal("Bring the shortlist", model.Form.Details);
             Assert.Equal((MakeTaskSource.AdminLine, 501L), (model.Form.Source!.Kind, model.Form.Source.Id));
         });
+    }
+}
+
+/// <summary>
+/// The member's own tasks from a throwaway folder (never this PC's tasks.json, never the Debug build's sample board), so a
+/// test sees the same menus in Debug and Release.
+/// </summary>
+internal sealed class TestTaskFolder : IDisposable
+{
+    private readonly string _dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "zinwe-tray-tasks-" + Guid.NewGuid().ToString("N"));
+
+    public TestTaskFolder() => Source = new LocalTaskSource(samples: false, directory: _dir);
+
+    public LocalTaskSource Source { get; }
+
+    public void Dispose()
+    {
+        try
+        {
+            if (System.IO.Directory.Exists(_dir))
+            {
+                System.IO.Directory.Delete(_dir, recursive: true);
+            }
+        }
+        catch (System.IO.IOException)
+        {
+            // best effort
+        }
     }
 }
