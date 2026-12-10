@@ -382,7 +382,7 @@ public sealed partial class TrayModel : IDisposable
         {
             _consent.Clear(); // removed from this company: a new one asks afresh
         }
-        _statusTimer.Interval = TimeSpan.FromSeconds(Update.Busy || FilesBusy ? 1 : 5);
+        _statusTimer.Interval = TimeSpan.FromSeconds(StatusSeconds(Update.Busy || FilesBusy, WindowVisible));
         if (Update.Show is false)
         {
             UpdateRefused = null;

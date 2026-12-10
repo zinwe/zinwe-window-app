@@ -588,7 +588,25 @@ public sealed partial class TrayModel
     private ChatPrefs _prefs = ChatPrefs.Load();
 
     /// <summary>The window can be seen (the open thread is pulled every 3 s only then).</summary>
-    public bool WindowVisible { get; set; }
+    public bool WindowVisible
+    {
+        get => _windowVisible;
+        set
+        {
+            _windowVisible = value;
+            // v1.7 · CHAT-02: the service's status (chat / task versions the live channel moves) every second while seen.
+            _statusTimer.Interval = TimeSpan.FromSeconds(StatusSeconds(Update.Busy || FilesBusy, value));
+        }
+    }
+
+    private bool _windowVisible;
+
+    /// <summary>
+    /// v1.7 · CHAT-02 (spec v17 N1): how often the tray asks the service for its status. 1 s while an update or a file
+    /// is moving (as before) and, new, while the window can be seen, so a live event shows within a second; else 5 s.
+    /// The service's own polling stays the fallback when live is off.
+    /// </summary>
+    internal static int StatusSeconds(bool busy, bool visible) => busy || visible ? 1 : 5;
 
     /// <summary>
     /// True when the service and the backend both have team chat: the Chat tab is a list, as on the phone, the admin row

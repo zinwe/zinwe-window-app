@@ -26,6 +26,12 @@ public sealed class AgentOptions
     /// </summary>
     public int MessagePollSeconds { get; set; } = 15;
 
+    /// <summary>
+    /// v1.7 · CHAT-02: open the live channel (core §3) when the backend offers it. Off = poll as 1.6 did. While it
+    /// delivers events, <see cref="MessagePollSeconds"/> stretches to 300 (core §7.3).
+    /// </summary>
+    public bool Live { get; set; } = true;
+
     public string DataDirectory { get; set; } = AgentInfo.DefaultDataDirectory;
 
     public EnforcementOptions Enforcement { get; set; } = new();

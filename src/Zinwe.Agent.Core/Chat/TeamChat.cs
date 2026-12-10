@@ -71,7 +71,8 @@ public sealed record TeamMessage(
     int SeenBy = 0,
     IReadOnlyList<string>? SeenNames = null,
     bool? Mine = null,
-    ChatFile? File = null)
+    ChatFile? File = null,
+    DateTimeOffset? EditedAt = null)
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool ByOwner => string.Equals(ByKind, "owner", StringComparison.OrdinalIgnoreCase);
@@ -323,7 +324,7 @@ public static class ChatJson
             Bool(e, "system") ?? false, Bool(e, "edited") ?? (Text(e, "edited_at") is { Length: > 0 }),
             Bool(e, "deleted") ?? (Text(e, "deleted_at") is { Length: > 0 }),
             Time(e, "at") ?? Time(e, "created_at") ?? default, seen, names, Bool(e, "mine") ?? Bool(e, "is_mine"),
-            e.TryGetProperty("file", out var file) ? ChatFiles.FromJson(file) : null);
+            e.TryGetProperty("file", out var file) ? ChatFiles.FromJson(file) : null, Time(e, "edited_at"));
     }
 
     private static (string Kind, long? MemberId, string Name) By(JsonElement e)

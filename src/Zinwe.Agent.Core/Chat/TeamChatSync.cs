@@ -36,6 +36,9 @@ public sealed class TeamChatSync
     public static readonly TimeSpan LeaveEvery = TimeSpan.FromMinutes(5);
     /// <summary>A refusal is shown by the tray once; the service keeps it this long for a tray that wasn't asking.</summary>
     public static readonly TimeSpan NoticeKeep = TimeSpan.FromMinutes(10);
+    /// <summary>v1.7 §7.3: the list and the open thread while the live channel delivers events.</summary>
+    public static readonly TimeSpan RelaxedEvery = TimeSpan.FromMinutes(5);
+    private const int LineTimesKeep = 500;
 
     /// <summary>The pseudo focus the tray sends while its day-off sheet is open: the asks are pulled at once.</summary>
     public const string LeaveFocus = "leave";
@@ -61,6 +64,11 @@ public sealed class TeamChatSync
     private DateTimeOffset _nextThread = DateTimeOffset.MinValue;
     private DateTimeOffset _nextLeave = DateTimeOffset.MinValue;
     private (string Key, DateTimeOffset At)? _focus;
+    private bool _relaxed;
+    private bool _listWoken, _threadWoken; // a live event arrived while that pull was running: pull again
+    // v1.7 R2: the envelope `at` of the last live copy applied per line id (a REST copy counts max(at, edited_at)).
+    private readonly Dictionary<long, DateTimeOffset> _lineAt = [];
+    private readonly Queue<long> _lineOrder = new();
 
     public TeamChatSync(BackendClient backend, MessageOutbox outbox, ILogger<TeamChatSync> logger, Func<DateTimeOffset>? clock = null)
     {
@@ -119,6 +127,145 @@ public sealed class TeamChatSync
         }
     }
 
+    /// <summary>
+    /// v1.7 §7.3: true while the live channel is synced; the list and the open thread are then pulled every 5 minutes
+    /// (events pull them sooner). Turning it off brings both back to 15 s / 3 s at once.
+    /// </summary>
+    public bool Relaxed
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _relaxed;
+            }
+        }
+        set
+        {
+            lock (_lock)
+            {
+                if (_relaxed && !value)
+                {
+                    var now = _clock();
+                    _nextList = Min(_nextList, now + ListEvery);
+                    _nextThread = Min(_nextThread, now + FocusEvery);
+                }
+                _relaxed = value;
+            }
+        }
+    }
+
+    private TimeSpan ListPace => _relaxed ? RelaxedEvery : ListEvery;
+
+    private TimeSpan FocusPace => _relaxed ? RelaxedEvery : FocusEvery;
+
+    private static DateTimeOffset Min(DateTimeOffset a, DateTimeOffset b) => a < b ? a : b;
+
+    /// <summary>v1.7 · a live event about a conversation (null = any): pull the list now, and that thread if it is open.</summary>
+    public void Wake(long? conversationId)
+    {
+        lock (_lock)
+        {
+            _nextList = DateTimeOffset.MinValue;
+            _listWoken = true;
+            var focus = _focus?.Key;
+            if (conversationId is null ? focus?.StartsWith("conv:", StringComparison.Ordinal) == true
+                    : focus == ChatKeys.Conversation(conversationId.Value))
+            {
+                _nextThread = DateTimeOffset.MinValue;
+                _threadWoken = true;
+            }
+        }
+    }
+
+    /// <summary>v1.7 · a live event about a task's chat: pull that thread now if it is open.</summary>
+    public void WakeTask(long taskId)
+    {
+        lock (_lock)
+        {
+            if (_focus?.Key == ChatKeys.Task(taskId))
+            {
+                _nextThread = DateTimeOffset.MinValue;
+                _threadWoken = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// v1.7 · a full line from a live event (<c>chat.message.new</c> / <c>.edited</c>), put into the cached thread so the
+    /// tray shows it before the REST pull lands. R2 (core §3.8): only when its envelope <paramref name="at"/> is not older
+    /// than the copy held; a deleted line never comes back. False when the thread isn't cached or the copy is older.
+    /// </summary>
+    public bool ApplyLine(long conversationId, TeamMessage line, DateTimeOffset at)
+    {
+        var key = ChatKeys.Conversation(conversationId);
+        lock (_lock)
+        {
+            if (!_threads.TryGetValue(key, out var thread) || thread.Messages is null)
+            {
+                return false;
+            }
+            var lines = thread.Messages.ToList();
+            var i = lines.FindIndex(m => m.Id == line.Id);
+            if (i >= 0)
+            {
+                if (lines[i].Deleted || at < HeldAt(lines[i]))
+                {
+                    return false;
+                }
+                lines[i] = line;
+            }
+            else
+            {
+                lines.Add(line);
+                lines.Sort((a, b) => a.At != b.At ? a.At.CompareTo(b.At) : a.Id.CompareTo(b.Id));
+            }
+            RememberAt(line.Id, at);
+            _threads[key] = thread with { Messages = lines };
+            PublishLocked();
+            return true;
+        }
+    }
+
+    /// <summary>v1.7 · <c>chat.message.deleted</c> always applies (core §3.8).</summary>
+    public bool DeleteLine(long conversationId, long lineId)
+    {
+        var key = ChatKeys.Conversation(conversationId);
+        lock (_lock)
+        {
+            if (!_threads.TryGetValue(key, out var thread) || thread.Messages is null
+                || thread.Messages.FirstOrDefault(m => m.Id == lineId) is not { } held || held.Deleted)
+            {
+                return false;
+            }
+            _threads[key] = thread with
+            {
+                Messages = [.. thread.Messages.Select(m => m.Id == lineId ? m with { Deleted = true, Body = "", File = null } : m)],
+            };
+            PublishLocked();
+            return true;
+        }
+    }
+
+    private DateTimeOffset HeldAt(TeamMessage m)
+    {
+        var own = m.EditedAt is { } edited && edited > m.At ? edited : m.At;
+        return _lineAt.TryGetValue(m.Id, out var at) && at > own ? at : own;
+    }
+
+    private void RememberAt(long id, DateTimeOffset at)
+    {
+        if (!_lineAt.ContainsKey(id))
+        {
+            _lineOrder.Enqueue(id);
+        }
+        _lineAt[id] = at;
+        while (_lineOrder.Count > LineTimesKeep)
+        {
+            _lineAt.Remove(_lineOrder.Dequeue());
+        }
+    }
+
     private bool HasQueued
     {
         get
@@ -163,8 +310,15 @@ public sealed class TeamChatSync
             var isTask = FocusKey(now)?.StartsWith("task:", StringComparison.Ordinal) == true;
             if (FocusKey(now) is { } key && (now >= _nextThread || drained.Chat) && (isTask || _backendState != TaskBackend.Off))
             {
+                lock (_lock)
+                {
+                    _threadWoken = false;
+                }
                 await PullThreadAsync(deviceToken, key, ct);
-                _nextThread = _clock() + FocusEvery;
+                lock (_lock)
+                {
+                    _nextThread = _threadWoken ? DateTimeOffset.MinValue : _clock() + FocusPace;
+                }
             }
         }
         catch (Exception e) when (IsDeferred(e, ct))
@@ -209,12 +363,18 @@ public sealed class TeamChatSync
             _backendState = TaskBackend.Unknown;
             _nextList = _nextPeople = _nextThread = _nextLeave = DateTimeOffset.MinValue;
             _focus = null;
+            _lineAt.Clear();
+            _lineOrder.Clear();
             PublishLocked();
         }
     }
 
     private async Task PullListAsync(string token, DateTimeOffset now, CancellationToken ct)
     {
+        lock (_lock)
+        {
+            _listWoken = false;
+        }
         var list = await _backend.GetConversationsAsync(token, ct);
         if (list is null)
         {
@@ -257,7 +417,10 @@ public sealed class TeamChatSync
         {
             Drop(id);
         }
-        _nextList = now + ListEvery;
+        lock (_lock)
+        {
+            _nextList = _listWoken ? DateTimeOffset.MinValue : now + ListPace;
+        }
     }
 
     private async Task PullThreadAsync(string token, string key, CancellationToken ct)

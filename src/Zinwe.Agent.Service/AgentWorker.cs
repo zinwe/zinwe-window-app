@@ -33,6 +33,8 @@ internal sealed partial class AgentWorker(
     Zinwe.Agent.Core.Pictures.PictureSync pictures,
     Zinwe.Agent.Core.Chat.TeamChatSync teamChat,
     Zinwe.Agent.Core.Chat.ChatFileSync files,
+    Zinwe.Agent.Core.Live.LiveChannelClient live,
+    Zinwe.Agent.Core.Live.LiveWakes wakes,
     MetricsUploadPump metrics,
     WorkStatusReader work,
     WorkTransitionLog workLog,
@@ -49,6 +51,8 @@ internal sealed partial class AgentWorker(
     // How often the chat loop checks for a reply the member just typed (a small local file read).
     // v1.4: 1 s, so the open team chat thread (pulled every 3 s by TeamChatSync) keeps its pace.
     private static readonly TimeSpan ChatReplyCheckInterval = TimeSpan.FromSeconds(1);
+    // v1.7 §7.3: MessagePollSeconds while the live channel is synced.
+    private static readonly TimeSpan StretchedPoll = TimeSpan.FromSeconds(300);
     // How often the heartbeat loop checks the widget's change log (a file-size check).
     private static readonly TimeSpan WorkChangeCheckInterval = TimeSpan.FromSeconds(2);
     // One enrol call never keeps the member waiting longer than this (no internet = a clear message, not a spinner).
@@ -126,6 +130,7 @@ internal sealed partial class AgentWorker(
             todos.Clear(); // ... nor send their to-dos as the new member's
             pictures.Clear(); // ... nor their picture
             files.Clear(); // ... nor their files
+            live.Clear(); // ... nor resume their live cursor
             LogEnrolled(response.DeviceId, response.ReEnrolled);
             return identity;
         }
@@ -170,6 +175,8 @@ internal sealed partial class AgentWorker(
         var fetchLoop = FileLoopAsync(() => files.FetchDue, t => files.SyncFetchAsync(identity.DeviceToken, t), chatCts.Token);
         // v1.5 round 2: while this PC holds shared files, one long-poll on the relay; each job is pushed from the file here.
         var serveLoop = ServeLoopAsync(identity.DeviceToken, chatCts.Token);
+        // v1.7 · CHAT-02: the live channel beside them; it only makes the chat loop pull sooner (and slower while it works).
+        var liveLoop = LiveLoopAsync(identity.DeviceToken, chatCts.Token);
         try
         {
             await BeatAsync(identity, ct);
@@ -177,7 +184,7 @@ internal sealed partial class AgentWorker(
         finally
         {
             await chatCts.CancelAsync();
-            foreach (var loop in new[] { chatLoop, sendLoop, fetchLoop, serveLoop })
+            foreach (var loop in new[] { chatLoop, sendLoop, fetchLoop, serveLoop, liveLoop })
             {
                 try
                 {
@@ -200,21 +207,39 @@ internal sealed partial class AgentWorker(
     private async Task MessageLoopAsync(DeviceIdentity identity, CancellationToken ct)
     {
         var interval = TimeSpan.FromSeconds(Math.Clamp(options.Value.MessagePollSeconds, 5, 300));
-        var next = DateTimeOffset.MinValue;
+        var last = DateTimeOffset.MinValue;
         while (!ct.IsCancellationRequested)
         {
             try
             {
+                // v1.7 §7.3: while the live channel delivers events, the full pull runs every 5 minutes; events wake the
+                // part they are about. Down for more than 20 s, or off: back to MessagePollSeconds at once.
+                var stretch = live.Stretch;
+                teamChat.Relaxed = stretch;
+                var now = DateTimeOffset.UtcNow;
                 // v1.5: a file line just went to the admin chat: pull it now, so it shows as sent.
-                if (DateTimeOffset.UtcNow >= next || messages.HasPendingReplies || pictures.HasWork || files.TakeAdminPosted())
+                var due = now >= last + (stretch ? StretchedPoll : interval)
+                    || messages.HasPendingReplies || pictures.HasWork || files.TakeAdminPosted();
+                var woken = wakes.Take();
+                if (due || woken.HasFlag(Zinwe.Agent.Core.Live.LiveWake.Messages))
                 {
                     await messages.SyncAsync(identity.DeviceToken, ct);
-                    await tasks.SyncAsync(identity.DeviceToken, ct);
-                    await todos.SyncAsync(identity.DeviceToken, ct);
-                    await pictures.SyncAsync(identity.DeviceToken, ct);
-                    next = DateTimeOffset.UtcNow + interval;
                 }
-                // v1.4 team chat paces itself: the open thread every 3 s, the list every 15 s, queued lines at once.
+                if (due || woken.HasFlag(Zinwe.Agent.Core.Live.LiveWake.Tasks))
+                {
+                    await tasks.SyncAsync(identity.DeviceToken, ct);
+                }
+                if (due || woken.HasFlag(Zinwe.Agent.Core.Live.LiveWake.Todos))
+                {
+                    await todos.SyncAsync(identity.DeviceToken, ct);
+                }
+                if (due)
+                {
+                    await pictures.SyncAsync(identity.DeviceToken, ct);
+                    last = DateTimeOffset.UtcNow;
+                }
+                // v1.4 team chat paces itself: the open thread every 3 s, the list every 15 s (5 min each while live
+                // works, sooner on an event), queued lines at once.
                 if (teamChat.Due)
                 {
                     await teamChat.SyncAsync(identity.DeviceToken, ct);
@@ -224,9 +249,72 @@ internal sealed partial class AgentWorker(
             {
                 // SyncAsync handles network/file faults itself; anything else must not take the agent down.
                 LogChatLoopFailed(e.Message);
-                next = DateTimeOffset.UtcNow + interval;
+                last = DateTimeOffset.UtcNow;
             }
-            await Task.Delay(ChatReplyCheckInterval, ct);
+            await wakes.WaitAsync(ChatReplyCheckInterval, ct);
+        }
+    }
+
+    /// <summary>
+    /// v1.7 · CHAT-02 · runs <see cref="Zinwe.Agent.Core.Live.LiveChannelClient"/> for this identity. A network change cuts
+    /// its wait short; a clock jump (the PC slept) reconnects at once. Ends quietly when live is off in config, or the
+    /// backend refuses the token (the heartbeat owns "removed"); restarted after an unexpected fault.
+    /// </summary>
+    private async Task LiveLoopAsync(string deviceToken, CancellationToken ct)
+    {
+        if (!options.Value.Live)
+        {
+            return;
+        }
+        void OnNetwork(object? sender, EventArgs e) => live.Nudge(force: false);
+        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnNetwork;
+        var watch = SleepWatchAsync(ct);
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    await live.RunAsync(deviceToken, ct);
+                    if (live.State == Zinwe.Agent.Core.Live.LiveState.Stopped)
+                    {
+                        return;
+                    }
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    LogChatLoopFailed("live: " + e.Message);
+                    await Task.Delay(TimeSpan.FromMinutes(1), ct);
+                }
+            }
+        }
+        finally
+        {
+            System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnNetwork;
+            try
+            {
+                await watch;
+            }
+            catch (OperationCanceledException)
+            {
+                // stopping
+            }
+        }
+    }
+
+    /// <summary>Timers stand still while the PC sleeps: a wall-clock jump of more than 30 s between 5 s ticks = it woke up.</summary>
+    private async Task SleepWatchAsync(CancellationToken ct)
+    {
+        var last = DateTimeOffset.UtcNow;
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), ct);
+            var now = DateTimeOffset.UtcNow;
+            if (now - last > TimeSpan.FromSeconds(30))
+            {
+                live.Nudge(force: true);
+            }
+            last = now;
         }
     }
 
@@ -367,6 +455,7 @@ internal sealed partial class AgentWorker(
                 pictures.Clear();
                 teamChat.Clear();
                 files.Clear();
+                live.Clear();
                 state.Set(AgentState.Rejected, message: RemovedMessage(company), removed: true);
                 LogDeviceRejected(identity.DeviceId, e.Message);
                 return; // back to the enrollment loop, which waits for a new Member ID

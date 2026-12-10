@@ -99,6 +99,16 @@ builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Tasks.TaskSync(
 builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Chat.TeamChatSync(
     sp.GetRequiredService<BackendClient>(), sp.GetRequiredService<MessageOutbox>(),
     sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Chat.TeamChatSync>>()));
+// v1.7 · CHAT-02: the live channel (core §3). Events wake the syncs above (and apply team chat lines at once); the cursor
+// lives in live-state.json in the data folder. Off in config (Agent:Live=false) = poll as 1.6 did.
+builder.Services.AddSingleton<Zinwe.Agent.Core.Live.LiveWakes>();
+builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Live.LiveDispatcher(
+    sp.GetRequiredService<Zinwe.Agent.Core.Chat.TeamChatSync>(), sp.GetRequiredService<Zinwe.Agent.Core.Live.LiveWakes>(),
+    sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Live.LiveDispatcher>>()));
+builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Live.LiveChannelClient(
+    sp.GetRequiredService<BackendClient>(), () => new Zinwe.Agent.Core.Live.ClientLiveSocket(),
+    new Zinwe.Agent.Core.Live.LiveCursorStore(DataDirectory(sp)), sp.GetRequiredService<Zinwe.Agent.Core.Live.LiveDispatcher>(),
+    sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Live.LiveChannelClient>>()));
 // The member's own to-dos - what the tray queued (outbox kind todo) out, GET todos/ in, served on the pipe.
 builder.Services.AddSingleton(sp => new Zinwe.Agent.Core.Tasks.TodoSync(
     sp.GetRequiredService<BackendClient>(), sp.GetRequiredService<MessageOutbox>(),
