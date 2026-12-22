@@ -8,8 +8,10 @@ namespace Zinwe.Agent.Core.Backend;
 /// <summary>v1.7 · what <c>/api/tasks/</c> holds for one own task beyond the legacy to-do JSON.</summary>
 /// <param name="DueTime">"HH:mm" or null.</param>
 /// <param name="UpdatedAt">The task's <c>updated_at</c> (the server's clock, at or after its <c>client_updated_at</c>).</param>
+/// <param name="Attachments">TASK-07: the task's files (null = the backend sent none).</param>
+/// <param name="Rev">The task's <c>rev</c> (only goes up; a delta row with a lower one is old news).</param>
 public sealed record OwnTaskExtras(long Id, string ClientId, string Priority, string? DueTime, string Note, string? Visibility, DateOnly? DueDate,
-    DateTimeOffset? UpdatedAt = null);
+    DateTimeOffset? UpdatedAt = null, IReadOnlyList<Chat.ChatFile>? Attachments = null, long? Rev = null);
 
 /// <summary>How a v1.7 own-task call went.</summary>
 public enum OwnTaskOutcome
@@ -132,8 +134,14 @@ public sealed partial class BackendClient
             time = Live.LiveJson.Text(due, "time") is { Length: >= 5 } t ? t[..5] : null;
             date = DateOnly.TryParse(Live.LiveJson.Text(due, "date"), CultureInfo.InvariantCulture, out var d) ? d : null;
         }
+        IReadOnlyList<Chat.ChatFile>? files = null;
+        if (e.TryGetProperty("attachments", out var a) && a.ValueKind == JsonValueKind.Array)
+        {
+            files = [.. a.EnumerateArray().Select(Chat.ChatFiles.FromJson).OfType<Chat.ChatFile>()];
+        }
         return new OwnTaskExtras(id, clientId, Live.LiveJson.Text(e, "priority") == DeviceTodo.High ? DeviceTodo.High : DeviceTodo.Normal,
-            time, Live.LiveJson.Text(e, "note") ?? "", Live.LiveJson.Text(e, "visibility"), date, Live.LiveJson.Time(e, "updated_at"));
+            time, Live.LiveJson.Text(e, "note") ?? "", Live.LiveJson.Text(e, "visibility"), date, Live.LiveJson.Time(e, "updated_at"),
+            files, Live.LiveJson.Long(e, "rev"));
     }
 
     private static async Task<JsonDocument?> ReadOwnTaskDocumentAsync(HttpResponseMessage response, CancellationToken ct)

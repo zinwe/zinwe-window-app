@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using Zinwe.Agent.Core.Backend;
+using Zinwe.Agent.Core.Chat;
 using Zinwe.Agent.Core.Ipc;
 using Zinwe.Agent.Core.Messages;
 
@@ -35,6 +36,18 @@ public sealed class TaskSync
     private TasksReply _snapshot = new(Supported: true);
     private string _fingerprint = "";
     private DateTimeOffset _offCheckedAt = DateTimeOffset.MinValue;
+    // v1.7 · TASK-07: the legacy task list carries no files, so they come from /api/tasks/?scope=assigned, read in
+    // full once and then only what changed since the last server_time (L74(3)). Keyed by task id.
+    private Dictionary<long, (long? Rev, IReadOnlyList<ChatFile> Files)> _files = [];
+    private string _filesApi = TaskBackend.Unknown;
+    private DateTimeOffset? _filesSince;
+    private DateTimeOffset _filesAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _filesRestUntil = DateTimeOffset.MinValue;
+    private string _filesListPrint = "";
+    private volatile bool _filesWanted;
+
+    /// <summary>With nothing new, a task's files are read again this often (a file added from the web or a phone).</summary>
+    public static readonly TimeSpan FilesEvery = TimeSpan.FromMinutes(5);
 
     public TaskSync(BackendClient backend, MessageOutbox outbox, ILogger<TaskSync> logger, string? dataDirectory = null,
         Func<DateTimeOffset>? clock = null)
@@ -82,6 +95,7 @@ public sealed class TaskSync
                 DeleteCache();
                 return;
             }
+            tasks = await WithFilesAsync(deviceToken, tasks, now, ct);
             Publish(TaskBackend.On, tasks, now);
             SaveCache(tasks, now);
         }
@@ -95,10 +109,90 @@ public sealed class TaskSync
         }
     }
 
+    /// <summary>A file went on or off a task here: read the task files on the next round.</summary>
+    public void FilesChanged() => _filesWanted = true;
+
+    /// <summary>
+    /// TASK-07 · the legacy list with each task's files filled in from <c>/api/tasks/</c>. Asked when the list changed,
+    /// after <see cref="FilesChanged"/>, every <see cref="FilesEvery"/>, and hourly on a backend without the task API. A
+    /// failure keeps the files known so far and rests the call for a minute; it never holds the list up.
+    /// </summary>
+    private async Task<DeviceTask[]> WithFilesAsync(string deviceToken, DeviceTask[] tasks, DateTimeOffset now, CancellationToken ct)
+    {
+        var print = string.Join(",", tasks.Select(t => t.Id + "@" + t.UpdatedAt?.ToUnixTimeMilliseconds()));
+        var due = _filesApi switch
+        {
+            TaskBackend.Off => now - _filesAt >= TodoSync.ApiRecheck,
+            TaskBackend.On => _filesWanted || print != _filesListPrint || now - _filesAt >= FilesEvery,
+            _ => true,
+        };
+        if (due && now >= _filesRestUntil && tasks.Length > 0)
+        {
+            try
+            {
+                _filesWanted = false;
+                var since = _filesApi == TaskBackend.On ? _filesSince : null;
+                var answer = await _backend.GetTaskListAsync(deviceToken, "assigned", since, ct);
+                if (answer is { SinceTooOld: true })
+                {
+                    since = null;
+                    answer = await _backend.GetTaskListAsync(deviceToken, "assigned", null, ct);
+                }
+                _filesAt = now;
+                _filesListPrint = print;
+                if (answer is null)
+                {
+                    _filesApi = TaskBackend.Off;
+                    _files = [];
+                    _filesSince = null;
+                }
+                else
+                {
+                    _filesApi = TaskBackend.On;
+                    _files = MergeFiles(since is null ? null : _files, answer.Rows);
+                    _filesSince = answer.ServerTime;
+                }
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException && !ct.IsCancellationRequested)
+            {
+                _filesRestUntil = now + TodoSync.ApiBackoff;
+                _logger.LogDebug("Task files deferred: {Error}", e.Message);
+            }
+        }
+        return _filesApi != TaskBackend.On ? tasks
+            : [.. tasks.Select(t => _files.TryGetValue(t.Id, out var f) ? t with { Attachments = f.Files } : t)];
+    }
+
+    /// <summary>A full answer (<paramref name="held"/> null) replaces; a delta drops removed tasks and older revs.</summary>
+    internal static Dictionary<long, (long? Rev, IReadOnlyList<ChatFile> Files)> MergeFiles(
+        IReadOnlyDictionary<long, (long? Rev, IReadOnlyList<ChatFile> Files)>? held, IReadOnlyList<TaskListRow> rows)
+    {
+        var map = held is null ? [] : new Dictionary<long, (long? Rev, IReadOnlyList<ChatFile> Files)>(held);
+        foreach (var row in rows)
+        {
+            if (map.TryGetValue(row.Id, out var had) && row.Rev is { } rev && had.Rev is { } old && rev < old)
+            {
+                continue;
+            }
+            if (row.Removed || row.Deleted)
+            {
+                map.Remove(row.Id);
+                continue;
+            }
+            map[row.Id] = (row.Rev, row.Attachments ?? []);
+        }
+        return map;
+    }
+
     /// <summary>The PC was removed or connected as someone else: forget the old member's tasks.</summary>
     public void Clear()
     {
         _offCheckedAt = DateTimeOffset.MinValue;
+        _files = [];
+        _filesApi = TaskBackend.Unknown;
+        _filesSince = null;
+        _filesAt = DateTimeOffset.MinValue;
+        _filesListPrint = "";
         Publish(TaskBackend.Unknown, [], null);
         DeleteCache();
     }
@@ -162,7 +256,8 @@ public sealed class TaskSync
         {
             return;
         }
-        var list = (current.Tasks ?? []).Select(t => t.Id == task.Id ? task : t).ToList();
+        // The action's answer comes from the legacy route, which carries no files: keep the ones known.
+        var list = (current.Tasks ?? []).Select(t => t.Id == task.Id ? task with { Attachments = task.Attachments ?? t.Attachments } : t).ToList();
         Publish(TaskBackend.On, list, current.SyncedAt);
     }
 

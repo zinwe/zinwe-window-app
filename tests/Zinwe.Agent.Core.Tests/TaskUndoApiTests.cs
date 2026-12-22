@@ -148,7 +148,7 @@ public sealed class TaskUndoApiTests : IDisposable
         outbox.AppendTaskAction(42, TaskActions.Start);
         var gets = 0;
         _backend.Respond = r =>
-            r.Method == HttpMethod.Get ? (++gets == 1 ? FakeBackend.Json(HttpStatusCode.OK, $"[{ReviewJson}]") : throw new HttpRequestException("offline"))
+            r.Method == HttpMethod.Get && !r.Path.StartsWith("/api/tasks/", StringComparison.Ordinal) ? (++gets == 1 ? FakeBackend.Json(HttpStatusCode.OK, $"[{ReviewJson}]") : throw new HttpRequestException("offline"))
             : r.Path.Contains("/41/", StringComparison.Ordinal)
                 ? FakeBackend.Json(HttpStatusCode.Conflict,
                     $$"""{"code": "undo_locked", "detail": "This task is locked. Ask Ananya to reopen it.", "task": {{ReviewJson.Replace("\"my_undo\": {", "\"was\": {")}}}""")

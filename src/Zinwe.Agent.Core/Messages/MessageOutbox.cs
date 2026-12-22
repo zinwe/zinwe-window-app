@@ -29,7 +29,7 @@ public sealed record OutboxReply(
     string? TodoId = null, string? ChatKey = null, long? MessageId = null, long? MemberId = null,
     string? FilePath = null, string? FileName = null, long? FileSize = null, string? FileId = null, DateTimeOffset? UploadedAt = null,
     string? Error = null, string? BatchId = null, string? Mime = null, string? ThumbB64 = null, int? Width = null, int? Height = null,
-    double? DurationS = null, bool Copied = false, long? UndoOf = null)
+    double? DurationS = null, bool Copied = false, long? UndoOf = null, bool VoiceNote = false)
 {
     /// <summary>
     /// v1.5 · a file to send in a chat: <see cref="ChatKey"/> ("conv:12", "direct:4", or <see cref="AdminKey"/> for the admin
@@ -40,6 +40,10 @@ public sealed record OutboxReply(
     /// keeps the <see cref="FileId"/> (and <see cref="UploadedAt"/>) here so a network error never registers twice, then
     /// posts the line with that file_id. Refused for good = <see cref="Refused"/> with <see cref="Error"/> (the words to
     /// show): "Failed", with Retry. Older services leave this kind alone.
+    /// v1.7 (CHAT-04): <see cref="VoiceNote"/> = a recorded voice note (WebM Opus, ≤ 2 min, <see cref="DurationS"/> set),
+    /// registered with <c>voice_note: true</c>. An older service ignores the flag and sends it as a plain audio file.
+    /// v1.7 (TASK-07): <see cref="ChatKey"/> may also be "taskfile:&lt;task id&gt;" or "todofile:&lt;client id&gt;": the file is
+    /// registered, then attached to that task instead of posted in a chat.
     /// </summary>
     public const string ChatFileKind = "chat_file";
 

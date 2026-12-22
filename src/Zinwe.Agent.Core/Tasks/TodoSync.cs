@@ -57,6 +57,8 @@ public sealed class TodoSync
     private DateTimeOffset _apiCheckedAt = DateTimeOffset.MinValue;
     private Dictionary<string, OwnTaskExtras> _extras = new(StringComparer.Ordinal);
     private DateTimeOffset _extrasAt = DateTimeOffset.MinValue;
+    // L74(3) · the server_time of the last task API answer: the next refresh asks only for what changed since (C31/C33).
+    private DateTimeOffset? _extrasSince;
     private DateTimeOffset _apiRestUntil = DateTimeOffset.MinValue;
     // Writes that stood whose priority / time / details still have to go by PATCH (create refused, task API failing).
     private readonly Dictionary<string, (DeviceTodo Todo, int Tries)> _owed = new(StringComparer.Ordinal);
@@ -165,12 +167,24 @@ public sealed class TodoSync
         }
     }
 
-    /// <summary>v1.7 · GET /api/tasks/?scope=personal: the parts the legacy list doesn't carry. Null answer = no task API.</summary>
+    /// <summary>
+    /// v1.7 · GET /api/tasks/?scope=personal: the parts the legacy list doesn't carry. Null answer = no task API. The
+    /// first call (and any after <see cref="Clear"/>, a refused <c>changed_since</c> or an answer without
+    /// <c>server_time</c>) reads every page; later ones (L74(3)) ask only for what changed since the last
+    /// <c>server_time</c>, drop rows whose <c>rev</c> is older than the one held, and drop deleted and removed tasks.
+    /// </summary>
     private async Task RefreshExtrasAsync(string deviceToken, DateTimeOffset now, CancellationToken ct)
     {
-        var extras = await _backend.GetOwnTaskExtrasAsync(deviceToken, ct);
+        var since = _api == TaskBackend.On ? _extrasSince : null;
+        var answer = await _backend.GetTaskListAsync(deviceToken, "personal", since, ct);
+        if (answer is { SinceTooOld: true })
+        {
+            _logger.LogDebug("The task API refused the stored changed_since: loading every own task again");
+            since = null;
+            answer = await _backend.GetTaskListAsync(deviceToken, "personal", null, ct);
+        }
         _apiCheckedAt = now;
-        if (extras is null)
+        if (answer is null)
         {
             if (_api != TaskBackend.Off)
             {
@@ -178,23 +192,65 @@ public sealed class TodoSync
             }
             _api = TaskBackend.Off;
             _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
+            _extrasSince = null;
             _owed.Clear();
             return;
         }
         _api = TaskBackend.On;
         _extrasAt = now;
-        var map = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
-        foreach (var x in extras)
+        _extras = MergeExtras(since is null ? null : _extras, answer.Rows);
+        _extrasSince = answer.ServerTime;
+    }
+
+    /// <summary>
+    /// A full answer (<paramref name="held"/> null) replaces the map; a delta changes it row by row: a removal
+    /// tombstone or a deleted task goes, an older <c>rev</c> than the one held is ignored, anything else replaces.
+    /// </summary>
+    internal static Dictionary<string, OwnTaskExtras> MergeExtras(IReadOnlyDictionary<string, OwnTaskExtras>? held,
+        IReadOnlyList<TaskListRow> rows)
+    {
+        var map = held is null
+            ? new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal)
+            : new Dictionary<string, OwnTaskExtras>(held, StringComparer.Ordinal);
+        foreach (var row in rows)
         {
-            map[x.ClientId] = x;
+            var known = map.Values.FirstOrDefault(x => x.Id == row.Id);
+            if (known is not null && row.Rev is { } rev && known.Rev is { } had && rev < had)
+            {
+                continue; // older than what we hold (the 10 s overlap, or a late page)
+            }
+            if (row.Removed || row.Deleted)
+            {
+                if (known is not null)
+                {
+                    map.Remove(known.ClientId);
+                }
+                if (row.Extras is { } gone)
+                {
+                    map.Remove(gone.ClientId);
+                }
+                continue;
+            }
+            if (row.Extras is { ClientId.Length: > 0 } x)
+            {
+                if (known is not null && known.ClientId != x.ClientId)
+                {
+                    map.Remove(known.ClientId);
+                }
+                map[x.ClientId] = x;
+            }
         }
-        _extras = map;
+        return map;
     }
 
     /// <summary>The legacy list with the v1.7 parts filled in (a due time only for the same day).</summary>
     private DeviceTodo[] Enrich(IReadOnlyList<DeviceTodo> todos) =>
         [.. todos.Select(d => _api == TaskBackend.On && _extras.TryGetValue(d.ClientId, out var x)
-            ? d with { Priority = x.Priority, DueTime = x.DueDate == d.DueDate ? x.DueTime : null, Note = x.Note, Visibility = x.Visibility }
+            ? d with
+            {
+                Priority = x.Priority, DueTime = x.DueDate == d.DueDate ? x.DueTime : null, Note = x.Note, Visibility = x.Visibility,
+                Attachments = x.Attachments,
+            }
             : d)];
 
     /// <summary>The PC was removed or connected as someone else: forget the old member's to-dos and what they queued.</summary>
@@ -205,6 +261,7 @@ public sealed class TodoSync
         _apiCheckedAt = DateTimeOffset.MinValue;
         _apiRestUntil = DateTimeOffset.MinValue;
         _extrasAt = DateTimeOffset.MinValue;
+        _extrasSince = null;
         _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
         _owed.Clear();
         _ownStamps.Clear();
@@ -222,6 +279,7 @@ public sealed class TodoSync
         }
         _outbox.RemoveTodos();
         _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
+        _extrasSince = null;
         _owed.Clear();
         Publish(TaskBackend.Off, [], null, now);
         DeleteCache();

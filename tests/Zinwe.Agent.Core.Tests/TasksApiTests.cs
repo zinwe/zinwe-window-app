@@ -219,7 +219,9 @@ public sealed class TasksApiTests : IDisposable
 
         await sync.SyncAsync("tok", CancellationToken.None);
 
-        Assert.Equal(["POST", "POST", "GET"], _backend.Requests.Select(r => r.Method.Method));
+        // TASK-07: the files come from the task API (a second GET, scope=assigned) after the legacy list.
+        Assert.Equal(["POST", "POST", "GET", "GET"], _backend.Requests.Select(r => r.Method.Method));
+        Assert.Equal(("/api/tasks/", "?scope=assigned&status=all&limit=300"), (_backend.Requests[3].Path, _backend.Requests[3].Query));
         Assert.Contains("\"start\"", _backend.Requests[0].Body);
         Assert.Contains("\"done\"", _backend.Requests[1].Body);
         Assert.Empty(outbox.PendingTaskActions());
