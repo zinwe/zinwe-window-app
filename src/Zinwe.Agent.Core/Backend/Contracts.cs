@@ -163,6 +163,8 @@ public sealed record AgentMessage(
 /// block. A 1.3 backend leaves them out: the task is then one person's (this member's), steps are anyone's.
 /// v1.6 (TASK-03) adds <paramref name="Rev"/> (goes up on every change; a backend without it has no undo) and
 /// <paramref name="MyUndo"/> (this member's own done that may still be undone, or null).
+/// v1.7 (TASK-07) adds <paramref name="Attachments"/>: the task's files (FileJSON, device routes). The legacy
+/// <c>/api/devices/tasks/</c> never carries them; the service fills them from <c>/api/tasks/</c>. Null = not known.
 /// </summary>
 public sealed record DeviceTask(
     long Id,
@@ -193,7 +195,8 @@ public sealed record DeviceTask(
     long? Member = null,
     DeviceTaskMe? Me = null,
     long? Rev = null,
-    DeviceTaskUndo? MyUndo = null);
+    DeviceTaskUndo? MyUndo = null,
+    IReadOnlyList<Chat.ChatFile>? Attachments = null);
 
 /// <summary>
 /// v1.6 (TASK-03) · <c>my_undo</c> on a task: the caller's newest status move that may still be undone. Undo it with
@@ -343,6 +346,7 @@ public enum TaskActionOutcome
 /// <param name="Visibility">v1.7, server to tray only: "private" (new) or "owner_can_read" (moved from 1.6).</param>
 /// <param name="SourceKind">v1.7, tray to server only, on create: "chat_line" / "admin_line" (Make task).</param>
 /// <param name="SourceId">The line's id for <see cref="SourceKind"/>.</param>
+/// <param name="Attachments">v1.7 (TASK-07), server to tray only: the task's files from <c>/api/tasks/</c>. Null = not known.</param>
 public sealed record DeviceTodo(
     string ClientId = "",
     string Title = "",
@@ -357,7 +361,8 @@ public sealed record DeviceTodo(
     string? Note = null,
     string? Visibility = null,
     string? SourceKind = null,
-    long? SourceId = null)
+    long? SourceId = null,
+    IReadOnlyList<Chat.ChatFile>? Attachments = null)
 {
     public const string Open = "open";
     public const string Done = "done";
@@ -536,7 +541,8 @@ public sealed record FileRegisterRequest(
     [property: JsonPropertyName("width"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Width = null,
     [property: JsonPropertyName("height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Height = null,
     [property: JsonPropertyName("duration_s"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? DurationS = null,
-    [property: JsonPropertyName("batch_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BatchId = null);
+    [property: JsonPropertyName("batch_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BatchId = null,
+    [property: JsonPropertyName("voice_note"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? VoiceNote = null);
 
 /// <summary>v1.5 round 2 · PATCH chat/files/&lt;id&gt;/ (the holder only): the hash once made, or "gone" (changed, moved or deleted here).</summary>
 public sealed record FilePatchRequest(
