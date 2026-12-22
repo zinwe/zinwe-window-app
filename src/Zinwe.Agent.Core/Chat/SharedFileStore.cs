@@ -169,7 +169,8 @@ public sealed class SharedFileStore
     public IReadOnlyList<SharedFile> Listing(string? userSid) =>
         [.. All().Where(e => e.State == ChatFile.StateOk && (e.UserSid is null || string.Equals(e.UserSid, userSid, StringComparison.OrdinalIgnoreCase)))
             .OrderByDescending(e => e.CreatedAt)
-            .Select(e => new SharedFile(e.Id, e.Name, e.Size, e.ChatKey, e.CreatedAt, e.StopAsked ? ChatFile.StateStopped : e.State))];
+            .Select(e => new SharedFile(e.Id, e.Name, e.Size, e.ChatKey, e.CreatedAt, e.StopAsked ? ChatFile.StateStopped : e.State,
+                LocalPath: e.Copied ? null : e.LocalRef))];
 
     private List<SharedEntry> Load()
     {

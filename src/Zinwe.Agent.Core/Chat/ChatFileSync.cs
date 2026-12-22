@@ -378,6 +378,56 @@ public sealed class ChatFileSync
         }
     }
 
+    /// <summary>TASK-07 · the registered file goes on the task; a refusal shows the server's sentence on the pending row.</summary>
+    private async Task AttachAsync(string token, OutboxReply item, long taskId, string fileId, CancellationToken ct)
+    {
+        var (outcome, error) = await _backend.AttachTaskFileAsync(token, taskId, fileId, ct);
+        switch (outcome)
+        {
+            case OwnTaskOutcome.Done:
+                Settled(item);
+                _logger.LogInformation("Put a file on a task");
+                break;
+            case OwnTaskOutcome.Gone:
+                Store.Remove(fileId);
+                Fail(item, TaskFiles.GoneTaskText, "the task is gone");
+                break;
+            default:
+                Store.Remove(fileId);
+                _outbox.Update(item.Id, i => i with { FileId = null, UploadedAt = null }); // a Retry registers it again
+                Fail(item, error ?? ChatFiles.FailedText, "attach refused (" + outcome + ")");
+                break;
+        }
+    }
+
+    /// <summary>TASK-07 · take a file off a task (the server stops sharing it). Gone counts as done.</summary>
+    private async Task DetachAsync(string token, OutboxReply item, long taskId, CancellationToken ct)
+    {
+        if (item.FileId is not { } fileId || !ChatFiles.IsValidId(fileId))
+        {
+            _outbox.Remove([item.Id]);
+            return;
+        }
+        var (outcome, error) = await _backend.DetachTaskFileAsync(token, taskId, fileId, ct);
+        if (outcome is OwnTaskOutcome.Done or OwnTaskOutcome.Gone)
+        {
+            Settled(item);
+            return;
+        }
+        Fail(item, error ?? ChatFiles.FailedText, "detach refused (" + outcome + ")");
+    }
+
+    private void Settled(OutboxReply item)
+    {
+        _outbox.Remove([item.Id]);
+        lock (_lock)
+        {
+            _reregistered.Remove(item.Id);
+            _backoff.Remove(item.Id);
+        }
+        TaskFilesChanged?.Invoke();
+    }
+
     private void BackOff(string itemId)
     {
         lock (_lock)
@@ -411,8 +461,48 @@ public sealed class ChatFileSync
         path is { Length: > 3 } && Path.IsPathFullyQualified(path) && !path.StartsWith(@"\\?\", StringComparison.Ordinal)
         && !path.StartsWith(@"\\.\", StringComparison.Ordinal);
 
+    /// <summary>
+    /// TASK-07 · an own task's server id by its client id (null = not on the server yet), set by the service from
+    /// <c>TodoSync</c>. Null = no task API here: own-task files wait, then fail after <see cref="TaskFiles.TodoWait"/>.
+    /// </summary>
+    public Func<string, long?>? TodoTaskId { get; set; }
+
+    /// <summary>TASK-07 · a file went on or off a task: the task lists read their files again.</summary>
+    public event Action? TaskFilesChanged;
+
+    // Own-task files waiting for their task's server id: since when (this run of the service).
+    private readonly Dictionary<string, DateTimeOffset> _todoWaits = new(StringComparer.Ordinal);
+
     private async Task SendOneAsync(string token, OutboxReply item, CancellationToken ct)
     {
+        var target = TaskFiles.Parse(item.ChatKey);
+        long? taskId = null;
+        if (target is { } t)
+        {
+            taskId = t.TaskId ?? (t.ClientId is { } cid ? TodoTaskId?.Invoke(cid) : null);
+            if (taskId is null)
+            {
+                DateTimeOffset since;
+                lock (_lock)
+                {
+                    since = _todoWaits.TryGetValue(item.Id, out var first) ? first : _todoWaits[item.Id] = _clock();
+                }
+                if (_clock() - since >= TaskFiles.TodoWait)
+                {
+                    Fail(item, TaskFiles.NotSavedText, "the task never reached the server");
+                }
+                else
+                {
+                    BackOff(item.Id); // the new task isn't on the server yet
+                }
+                return;
+            }
+            if (item.Action == TaskFiles.Detach)
+            {
+                await DetachAsync(token, item, taskId.Value, ct);
+                return;
+            }
+        }
         var fileId = item.FileId;
         if (fileId is null)
         {
@@ -444,7 +534,8 @@ public sealed class ChatFileSync
             }
             var name = ChatFiles.SafeName(item.FileName ?? Path.GetFileName(item.FilePath));
             var reg = await _backend.RegisterFileAsync(token, new FileRegisterRequest(name, size, item.Mime ?? ChatFiles.MimeOf(name),
-                item.FilePath!, null, item.ThumbB64, item.Width, item.Height, item.DurationS, item.BatchId), ct);
+                item.FilePath!, null, item.ThumbB64, item.Width, item.Height, item.DurationS, item.BatchId,
+                VoiceNote: item.VoiceNote && target is null ? true : null), ct);
             switch (reg.Outcome)
             {
                 case ChatWriteOutcome.Done:
@@ -467,6 +558,12 @@ public sealed class ChatFileSync
                     Fail(item, reg.Error ?? ChatFiles.FailedText, "registration refused");
                     return;
             }
+        }
+
+        if (taskId is { } onTask)
+        {
+            await AttachAsync(token, item, onTask, fileId, ct);
+            return;
         }
 
         FilePostResult result;
@@ -1346,8 +1443,10 @@ public sealed class ChatFileSync
         var stopping = all.Where(e => e.StopAsked).Select(e => e.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var gone = all.Where(e => e.State != ChatFile.StateOk).Select(e => e.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var forgotten = _forgotten;
+        var paths = local.Where(l => l.LocalPath is not null).ToDictionary(l => l.Id, l => l.LocalPath, StringComparer.OrdinalIgnoreCase);
         var merged = server.Where(f => !gone.Contains(f.Id) && !forgotten.Contains(f.Id))
-            .Select(f => stopping.Contains(f.Id) ? f with { State = ChatFile.StateStopped } : f).ToList();
+            .Select(f => stopping.Contains(f.Id) ? f with { State = ChatFile.StateStopped } : f)
+            .Select(f => paths.TryGetValue(f.Id, out var p) ? f with { LocalPath = p } : f).ToList();
         merged.AddRange(local.Where(l => !merged.Any(f => string.Equals(f.Id, l.Id, StringComparison.OrdinalIgnoreCase))));
         return [.. merged.OrderByDescending(f => f.CreatedAt)];
     }

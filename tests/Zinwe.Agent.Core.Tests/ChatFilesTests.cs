@@ -419,6 +419,136 @@ public sealed class ChatFilesTests : IDisposable
         Assert.Null(Assert.Single(outbox.PendingFiles()).BatchId);
     }
 
+    // ---- v1.7: voice notes and files on tasks (CHAT-04, TASK-07) -------------------------------------------------
+
+    [Fact]
+    public async Task A_voice_note_registers_with_voice_note_true_and_a_plain_file_never_sends_the_flag()
+    {
+        Backend();
+        var outbox = Outbox();
+        var voice = Picked("Voice note.webm", 4000);
+        outbox.AppendChatFiles([new OutboxReply("", "", _now, ChatKey: "conv:3", FilePath: voice, FileName: VoiceNotes.FileName,
+            FileSize: 4000, Mime: VoiceNotes.Mime, DurationS: 7.4, VoiceNote: true)]);
+        Queue(outbox, Picked());
+        await Sync(outbox).SyncSendAsync("tok", CancellationToken.None);
+
+        var registers = _net.Seen.Where(r => r is { Method.Method: "POST", Path: "/api/devices/chat/files/" }).ToList();
+        Assert.Equal(2, registers.Count);
+        using var first = JsonDocument.Parse(registers[0].Body);
+        Assert.True(first.RootElement.GetProperty("voice_note").GetBoolean());
+        Assert.Equal(("audio/webm", 7.4), (first.RootElement.GetProperty("mime").GetString(), first.RootElement.GetProperty("duration_s").GetDouble()));
+        Assert.DoesNotContain("voice_note", registers[1].Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_file_for_a_task_is_registered_then_attached_not_posted_in_a_chat()
+    {
+        Backend(r => r is { Method.Method: "POST", Path: "/api/tasks/41/attachments/" } ? Json(HttpStatusCode.OK, """{"id": 41}""") : null);
+        var outbox = Outbox();
+        Queue(outbox, Picked(), key: TaskFiles.TaskKey(41), caption: "");
+        var sync = Sync(outbox);
+        var changed = 0;
+        sync.TaskFilesChanged += () => changed++;
+
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+
+        var attach = _net.Seen.Single(r => r.Path == "/api/tasks/41/attachments/");
+        Assert.Equal($$"""{"file_id": "{{FileId}}"}""", attach.Body);
+        Assert.DoesNotContain(_net.Seen, r => r.Path.Contains("/messages/", StringComparison.Ordinal));
+        Assert.Empty(outbox.PendingFiles());
+        Assert.Equal(1, changed);
+        Assert.NotNull(sync.Store.Get(FileId)); // it stays on this PC and is served like a chat file
+    }
+
+    [Fact]
+    public async Task An_own_new_task_waits_for_its_server_id_and_a_refusal_shows_the_servers_words()
+    {
+        Backend(r => r is { Method.Method: "POST", Path: "/api/tasks/812/attachments/" }
+            ? Json(HttpStatusCode.BadRequest, """{"file_id": ["This type of file can't go on a task."]}""") : null);
+        var outbox = Outbox();
+        var item = Queue(outbox, Picked("Clip.pdf"), key: TaskFiles.TodoKey("abc"), caption: "");
+        var sync = Sync(outbox);
+        long? id = null;
+        sync.TodoTaskId = _ => id;
+
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain(_net.Seen, r => r is { Method.Method: "POST", Path: "/api/devices/chat/files/" }); // waits: no id yet
+
+        id = 812;
+        _now += TimeSpan.FromMinutes(5);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        var failed = Assert.Single(outbox.PendingFiles());
+        Assert.Equal((item.Id, true, "This type of file can't go on a task."), (failed.Id, failed.Refused, failed.Error));
+        Assert.Null(failed.FileId); // Retry registers it again
+    }
+
+    [Fact]
+    public async Task An_own_task_that_never_reaches_the_server_fails_its_files_after_an_hour()
+    {
+        Backend();
+        var outbox = Outbox();
+        Queue(outbox, Picked(), key: TaskFiles.TodoKey("abc"), caption: "");
+        var sync = Sync(outbox);
+        sync.TodoTaskId = _ => null;
+
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.Null(Assert.Single(outbox.PendingFiles()).Error); // still waiting
+        _now += TaskFiles.TodoWait;
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+
+        Assert.Equal(TaskFiles.NotSavedText, Assert.Single(outbox.PendingFiles()).Error);
+    }
+
+    [Fact]
+    public async Task Removing_a_file_from_a_task_deletes_it_there_and_a_gone_task_counts_as_done()
+    {
+        Backend(r => r.Method == HttpMethod.Delete
+            ? (r.Path.Contains("/41/", StringComparison.Ordinal) ? Json(HttpStatusCode.OK, "{}") : Json(HttpStatusCode.NotFound, "{}")) : null);
+        var outbox = Outbox();
+        outbox.AppendChatFiles([
+            new OutboxReply("", "", _now, ChatKey: TaskFiles.TaskKey(41), FileId: FileId, Action: TaskFiles.Detach),
+            new OutboxReply("", "", _now, ChatKey: TaskFiles.TaskKey(42), FileId: FileId, Action: TaskFiles.Detach),
+        ]);
+        var sync = Sync(outbox);
+        var changed = 0;
+        sync.TaskFilesChanged += () => changed++;
+
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+
+        Assert.Equal([$"/api/tasks/41/attachments/{FileId}/", $"/api/tasks/42/attachments/{FileId}/"],
+            _net.Seen.Where(r => r.Method == HttpMethod.Delete).Select(r => r.Path));
+        Assert.Empty(outbox.PendingFiles());
+        Assert.Equal(2, changed);
+    }
+
+    [Theory]
+    [InlineData("taskfile:41", 41L, null)]
+    [InlineData("todofile:0123abc", null, "0123abc")]
+    [InlineData("taskfile:x", null, null)]
+    [InlineData("taskfile:-4", null, null)]
+    [InlineData("conv:3", null, null)]
+    [InlineData("todofile:", null, null)]
+    public void Task_file_keys_parse_strictly(string key, long? taskId, string? clientId)
+    {
+        var parsed = TaskFiles.Parse(key);
+        Assert.Equal((taskId, clientId), parsed is { } p ? (p.TaskId, p.ClientId) : (null, null));
+    }
+
+    [Fact]
+    public void Task_file_words_and_rules_match_the_boards()
+    {
+        Assert.True(TaskFiles.Allowed("Plan.pdf"));
+        Assert.True(TaskFiles.Allowed("Site.jpg"));
+        Assert.False(TaskFiles.Allowed("Walkthrough.mp4"));
+        Assert.False(TaskFiles.Allowed("Voice note.webm"));
+        Assert.Equal(("3 files", "1 file", "Files · 3"), (TaskFiles.CountLabel(3), TaskFiles.CountLabel(1), TaskFiles.SectionLabel(3)));
+        Assert.Equal("Opens while Karan’s PC is on", TaskFiles.OpensWhileText("Karan"));
+        var theirs = new ChatFile("a", "PO.pdf", 250_880, SenderFirst: "Ananya", Mine: false);
+        Assert.Equal("245 KB · from Ananya", TaskFiles.Meta(theirs));
+        Assert.Equal("1.2 MB · kept on your PC", TaskFiles.Meta(theirs with { Size = 1_258_291, Mine = true }));
+        Assert.Equal((17, 0), (TaskFiles.Room(2, 1), TaskFiles.Room(20, 3)));
+    }
+
     // ---- Sending: register, then the line ---------------------------------------------------------------------------
 
     [Fact]
@@ -453,7 +583,7 @@ public sealed class ChatFilesTests : IDisposable
         var held = Assert.Single(sync.Store.All());
         Assert.Equal((FileId, path, 2048L, "conv:3", Sid), (held.Id, held.LocalRef, held.Size, held.ChatKey, held.UserSid));
         Assert.Equal(File.GetLastWriteTimeUtc(path), held.LastWriteUtc);
-        Assert.Equal([new SharedFile(FileId, "Quote-Lumen.pdf", 2048, "conv:3", _now)], sync.Snapshot.Shared);
+        Assert.Equal([new SharedFile(FileId, "Quote-Lumen.pdf", 2048, "conv:3", _now, LocalPath: path)], sync.Snapshot.Shared); // v1.7: the tray plays its own voice notes from here
         Assert.True(File.Exists(path)); // the member's file stays where it is
     }
 

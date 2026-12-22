@@ -58,6 +58,7 @@ public sealed class TaskFilesSyncTests : IDisposable
 
         await sync.SyncAsync("tok", CancellationToken.None);
         Assert.Equal("PO.pdf", sync.Snapshot.Todos!.Single().Attachments!.Single().Name);
+        Assert.Equal((812L, (long?)null), (sync.ServerIdOf(Id), sync.ServerIdOf("other"))); // files for an own task go to this id
 
         _now += TodoSync.ExtrasEvery;
         await sync.SyncAsync("tok", CancellationToken.None);

@@ -169,9 +169,11 @@ public sealed record FileState(string Id, string State, string? Path = null, str
 /// <summary>
 /// One of the member's own shared files ("My shared files"): name, size, the chat it went to (its key, and its name when the
 /// server's list said it), when, and its state.
+/// v1.7 (CHAT-04): <paramref name="LocalPath"/> = where the file stays on this PC, so the tray can play its own voice notes
+/// without asking the relay (it opens it only inside its own voice-note folder). Null from older services.
 /// </summary>
 public sealed record SharedFile(string Id, string Name, long Size, string? ChatKey, DateTimeOffset CreatedAt, string State = ChatFile.StateOk,
-    string? ChatName = null);
+    string? ChatName = null, string? LocalPath = null);
 
 /// <summary>
 /// The service's reply to a "files" pipe request. <see cref="Info"/> null = not known yet, or a backend without file sharing:

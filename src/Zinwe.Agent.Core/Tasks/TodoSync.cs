@@ -59,6 +59,9 @@ public sealed class TodoSync
     private DateTimeOffset _extrasAt = DateTimeOffset.MinValue;
     // L74(3) · the server_time of the last task API answer: the next refresh asks only for what changed since (C31/C33).
     private DateTimeOffset? _extrasSince;
+    // TASK-07 · client_id → server id, for files put on an own task (read from the file loop's thread).
+    private volatile Dictionary<string, long> _ids = new(StringComparer.Ordinal);
+    private volatile bool _filesWanted;
     private DateTimeOffset _apiRestUntil = DateTimeOffset.MinValue;
     // Writes that stood whose priority / time / details still have to go by PATCH (create refused, task API failing).
     private readonly Dictionary<string, (DeviceTodo Todo, int Tries)> _owed = new(StringComparer.Ordinal);
@@ -78,6 +81,12 @@ public sealed class TodoSync
             Publish(TaskBackend.On, cached.Todos, cached.MemberId, cached.SyncedAt);
         }
     }
+
+    /// <summary>TASK-07 · the server id of an own task (null = not on the server yet, or no task API here).</summary>
+    public long? ServerIdOf(string clientId) => _ids.TryGetValue(clientId, out var id) ? id : null;
+
+    /// <summary>TASK-07 · a file went on or off an own task: read the task API on the next round.</summary>
+    public void FilesChanged() => _filesWanted = true;
 
     /// <summary>What the widget gets over the pipe. Always <see cref="TodosReply.Supported"/> (this agent knows to-dos).</summary>
     public TodosReply Snapshot => Volatile.Read(ref _snapshot);
@@ -118,8 +127,9 @@ public sealed class TodoSync
                 return;
             }
             if (_api == TaskBackend.On && !ApiResting(now)
-                && (sent || (!asked && (woken || _owed.Count > 0 || now - _extrasAt >= ExtrasEvery))))
+                && (sent || (!asked && (woken || _filesWanted || _owed.Count > 0 || now - _extrasAt >= ExtrasEvery))))
             {
+                _filesWanted = false;
                 await TryRefreshExtrasAsync(deviceToken, now, ct);
             }
             if (_api == TaskBackend.On && _owed.Count > 0 && !ApiResting(now))
@@ -550,6 +560,10 @@ public sealed class TodoSync
 
     private void Publish(string backend, IReadOnlyList<DeviceTodo> todos, long? memberId, DateTimeOffset? syncedAt)
     {
+        _ids = _api == TaskBackend.On
+            ? _extras.Values.Where(x => x.ClientId.Length > 0).GroupBy(x => x.ClientId, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First().Id, StringComparer.Ordinal)
+            : new Dictionary<string, long>(StringComparer.Ordinal);
         lock (_lock)
         {
             var print = backend + "|" + _api + "|" + memberId + "|" + JsonSerializer.Serialize(todos.ToArray(), BackendJsonContext.Default.DeviceTodoArray);

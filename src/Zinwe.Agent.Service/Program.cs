@@ -136,10 +136,20 @@ builder.Services.AddSingleton(sp =>
     {
         Zinwe.Agent.Core.Chat.SharedCopies.EnsureRoot();
     }
-    return new Zinwe.Agent.Core.Chat.ChatFileSync(
+    var files = new Zinwe.Agent.Core.Chat.ChatFileSync(
         sp.GetRequiredService<BackendClient>(), sp.GetRequiredService<Zinwe.Agent.Core.Chat.ChatFileTransfer>(),
         sp.GetRequiredService<MessageOutbox>(), sp.GetRequiredService<IWidgetFolder>(), sp.GetRequiredService<Zinwe.Agent.Core.Chat.IUserFiles>(),
         sp.GetRequiredService<ILogger<Zinwe.Agent.Core.Chat.ChatFileSync>>(), DataDirectory(sp));
+    // v1.7 (TASK-07): files on tasks. An own task's files wait for its server id; a change re-reads the task files.
+    var todos = sp.GetRequiredService<Zinwe.Agent.Core.Tasks.TodoSync>();
+    var tasks = sp.GetRequiredService<Zinwe.Agent.Core.Tasks.TaskSync>();
+    files.TodoTaskId = todos.ServerIdOf;
+    files.TaskFilesChanged += () =>
+    {
+        todos.FilesChanged();
+        tasks.FilesChanged();
+    };
+    return files;
 });
 // v1.7 (CHAT-03): link preview cards for the tray's chat bubbles (pipe "preview"), asked of the backend only while this PC
 // is connected; a 401 on that optional route never counts as "removed".
