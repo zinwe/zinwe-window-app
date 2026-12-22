@@ -134,6 +134,12 @@ public sealed class LiveTimings
     /// <summary>4409 (replaced): no timer reconnect on the web; a service has no "visible again", so it waits this long or a nudge.</summary>
     public TimeSpan ReplacedRecheck { get; init; } = TimeSpan.FromMinutes(60);
 
+    /// <summary>
+    /// L74(1): the tray window being shown ends a 4409 wait (the Windows "visible again"), at most once per this gap, so
+    /// two of the member's PCs both open never take the socket from each other again and again.
+    /// </summary>
+    public TimeSpan ShownGap { get; init; } = TimeSpan.FromMinutes(2);
+
     /// <summary>1012 (server restart): reconnect within this jitter.</summary>
     public TimeSpan RestartJitter { get; init; } = TimeSpan.FromSeconds(5);
 

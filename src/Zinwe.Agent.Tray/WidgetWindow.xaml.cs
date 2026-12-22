@@ -118,6 +118,7 @@ public partial class WidgetWindow : Window
             if (IsVisible)
             {
                 PlaceAboveTaskbar();
+                _model.OnWindowShown(); // L74(1): the foreground trigger for the live channel
             }
             OnVisibility();
             _zingle.SetOnScreen(IsVisible && WindowState != WindowState.Minimized);

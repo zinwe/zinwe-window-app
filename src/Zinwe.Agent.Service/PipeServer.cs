@@ -29,7 +29,7 @@ internal sealed partial class PipeServer(
     Zinwe.Agent.Core.Tasks.TaskSync tasks, Zinwe.Agent.Core.Tasks.TodoSync todos, Zinwe.Agent.Core.Pictures.PictureSync pictures,
     Zinwe.Agent.Core.Zingles.ZingleSync zingles, Zinwe.Agent.Core.Chat.TeamChatSync teamChat,
     Zinwe.Agent.Core.Chat.ChatFileSync files, Zinwe.Agent.Core.Chat.LinkPreviewSource previews,
-    Zinwe.Agent.Core.Features.Web.ForegroundInbox? inbox = null)
+    Zinwe.Agent.Core.Features.Web.ForegroundInbox? inbox = null, Zinwe.Agent.Core.Live.LiveChannelClient? live = null)
     : BackgroundService
 {
     private const int MaxInstances = 8;
@@ -126,6 +126,12 @@ internal sealed partial class PipeServer(
                 {
                     // v1.7 (CHAT-03): a chat link's preview card, from the cache or one backend ask (at most 4 s).
                     await writer.WriteLineAsync(PipeProtocol.Serialize(await previews.AskAsync(request.Url, cts.Token)).AsMemory(), cts.Token);
+                }
+                else if (request.Type == PipeProtocol.RequestTypes.Shown)
+                {
+                    // v1.7 (L74(1)): the tray window was shown: the foreground trigger that ends a 4409 wait.
+                    var cut = live?.Shown() == true;
+                    await writer.WriteLineAsync(PipeProtocol.Serialize(new PipeProtocol.EnrollAck(cut, cut ? "reconnecting" : "ok")).AsMemory(), cts.Token);
                 }
                 else if (request.Type == PipeProtocol.RequestTypes.Todos)
                 {

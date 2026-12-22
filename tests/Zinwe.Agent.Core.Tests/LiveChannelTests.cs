@@ -364,6 +364,33 @@ public sealed class LiveChannelTests : IDisposable
     }
 
     [Fact]
+    public async Task The_tray_window_shown_ends_a_replaced_wait_once_per_gap_and_nothing_else()
+    {
+        _server.Tickets.Enqueue(() => Ok());
+        _server.Tickets.Enqueue(() => Ok());
+        _sockets.Enqueue(new FakeLiveSocket().Frame("""{"t":"ready"}""").Frame("""{"t":"synced","cursor":"10"}""").Close(4409));
+        _sockets.Enqueue(new FakeLiveSocket().Frame("""{"t":"ready"}""").Frame("""{"t":"synced","cursor":"11"}""").Close(4409));
+        var client = new LiveChannelClient(_server, () => _sockets.Dequeue(), Store(), _sink, null, Quick, () => _now,
+            (d, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct), () => 0.5);
+        Assert.False(client.Shown()); // not replaced: nothing to cut
+        var run = RunAsync(client);
+        await UntilAsync(() => client.State == LiveState.Off);
+        await Task.Delay(20);
+
+        Assert.True(client.Shown()); // L74(1): the foreground trigger takes the socket back at once
+        await UntilAsync(() => _server.TicketCalls == 2 && client.State == LiveState.Off);
+        await Task.Delay(20);
+        Assert.False(client.Shown()); // replaced again within the gap: wait the timer (no ping-pong between two PCs)
+        await Task.Delay(100);
+        Assert.Equal(2, _server.TicketCalls);
+
+        _now += new LiveTimings().ShownGap;
+        Assert.True(client.Shown());
+        _cts.Cancel();
+        await run;
+    }
+
+    [Fact]
     public async Task Network_changes_cut_a_backoff_short_once_per_10_s()
     {
         var client = Hanging();

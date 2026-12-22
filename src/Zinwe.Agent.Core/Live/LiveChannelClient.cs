@@ -47,6 +47,8 @@ public sealed class LiveChannelClient
     private (DateTimeOffset Server, DateTimeOffset Local)? _serverTime;
     private DateTimeOffset _softNudgeAt = DateTimeOffset.MinValue;
     private bool _serverWait; // waiting a time the server asked for (429 / 4429): a network change doesn't cut it
+    private bool _replacedWait; // waiting after 4409: only a wake, the tray window shown (L74) or the 60 min timer end it
+    private DateTimeOffset _shownAt = DateTimeOffset.MinValue;
     private string? _savedCursor;
     private DateTimeOffset _savedAt = DateTimeOffset.MinValue;
     private int _unsaved;
@@ -154,6 +156,32 @@ public sealed class LiveChannelClient
         }
         old.Cancel();
         old.Dispose();
+    }
+
+    /// <summary>
+    /// L74(1) · the member opened the tray window: the foreground trigger the web gets from "visible again". It ends a
+    /// 4409 (replaced) wait so this PC takes the live socket back, at most once per <see cref="LiveTimings.ShownGap"/>; in
+    /// any other state it does nothing (the 60-minute timer stays). True when it cut the wait.
+    /// </summary>
+    public bool Shown()
+    {
+        CancellationTokenSource old;
+        lock (_lock)
+        {
+            var now = _clock();
+            if (!_replacedWait || now - _shownAt < _times.ShownGap)
+            {
+                return false;
+            }
+            _shownAt = now;
+            _attempt = 0;
+            old = _nudge;
+            _nudge = new CancellationTokenSource();
+        }
+        _logger.LogInformation("The tray window was shown: taking the live socket back after it was replaced");
+        old.Cancel();
+        old.Dispose();
+        return true;
     }
 
     /// <summary>Another member on this PC, or the PC removed: forget the cursor and the ids seen.</summary>
@@ -293,7 +321,21 @@ public sealed class LiveChannelClient
             case 4409:
                 _logger.LogInformation("The live socket was replaced by a newer one for this member: polling as before");
                 SetState(LiveState.Off);
-                await WaitAsync(_times.ReplacedRecheck, ct);
+                lock (_lock)
+                {
+                    _replacedWait = true;
+                }
+                try
+                {
+                    await WaitAsync(_times.ReplacedRecheck, ct);
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        _replacedWait = false;
+                    }
+                }
                 return;
             case 4426:
                 SetState(LiveState.Off);

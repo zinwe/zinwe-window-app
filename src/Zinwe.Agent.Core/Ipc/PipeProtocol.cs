@@ -87,6 +87,12 @@ public static class PipeProtocol
         /// older service answers "not supported" (the tray then shows plain links and stops asking).
         /// </summary>
         public const string Preview = "preview";
+        /// <summary>
+        /// v1.7 (L74(1)): the tray window was just shown. The service treats it as the foreground trigger: a live socket
+        /// another tab or PC replaced (4409) is taken back at once instead of after 60 minutes. Accepted = it cut that
+        /// wait. An older service answers "not supported"; the tray never waits on it.
+        /// </summary>
+        public const string Shown = "shown";
     }
 
     /// <summary>
@@ -280,6 +286,10 @@ public static class AgentPipeClient
             return null;
         }
     }
+
+    /// <summary>L74(1) · the tray window was shown (see <see cref="PipeProtocol.RequestTypes.Shown"/>). Null = no service.</summary>
+    public static Task<PipeProtocol.EnrollAck?> WindowShownAsync(TimeSpan timeout, CancellationToken ct = default) =>
+        SendAsync(new PipeProtocol.Request(PipeProtocol.RequestTypes.Shown), timeout, ct);
 
     /// <summary>
     /// FR-44: set or remove the member's picture. Null when the service isn't reachable; an older service answers
