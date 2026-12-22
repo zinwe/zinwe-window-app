@@ -9,6 +9,8 @@ using System.Windows.Threading;
 using Zinwe.Agent.Core.Tasks;
 using Zinwe.Agent.Tray.Widget;
 
+using Zinwe.Agent.Core.Chat;
+
 namespace Zinwe.Agent.Tray.Views;
 
 /// <summary>
@@ -224,6 +226,28 @@ internal static class TaskPanel
         }.Res(Border.BackgroundProperty, "Z.Surface");
         card.MouseLeftButtonDown += (_, e) => e.Handled = true; // a click inside never reaches the scrim
         AutomationProperties.SetName(card, "Task: " + t.Title);
+        // v1.7 · WA-03 / TASK-07 (WinTaskDetail taskDrop): drop files on the open task, or paste a copied file or picture
+        // (L44), and they go on it from this PC.
+        if (m.CanAddTaskFiles(it))
+        {
+            var dropHost = new ContentControl { Focusable = false, Visibility = Visibility.Collapsed };
+            root.Children.Add(dropHost);
+            DropPaste.Wire(card, dropHost, () => m.Item(key) is { } now && m.CanAddTaskFiles(now)
+                ? DropPaste.Zone(TaskFiles.DropTitle, TaskFiles.DropNote) : null, files =>
+                {
+                    if (m.Item(key) is { } now)
+                    {
+                        m.AttachToTask(now, files);
+                    }
+                });
+            DropPaste.WirePaste(card, () => m.Item(key) is { } now && m.CanAddTaskFiles(now), () => m.PastedFolder, files =>
+            {
+                if (m.Item(key) is { } now)
+                {
+                    m.AttachToTask(now, files);
+                }
+            });
+        }
         return card;
     }
 
@@ -318,6 +342,12 @@ internal static class TaskPanel
             d.Children.Add(Tv.Caps("Details"));
             d.Children.Add(Ui.Text(t.Note.Trim(), 13.5, fg: "Z.Ink2", wrap: true));
             body.Children.Add(d);
+        }
+
+        // v1.7 · TASK-07 (WinTaskDetail): Files · n, Add a file, and where they are kept.
+        if (m.TaskFilesShown(it))
+        {
+            body.Children.Add(TaskFilesView.Section(it, m));
         }
     }
 

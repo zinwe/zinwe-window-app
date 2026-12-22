@@ -270,6 +270,17 @@ public sealed class TeamThreadView : UserControl
     private readonly Border _composer = new() { BorderThickness = new Thickness(0, 1, 0, 0), Padding = new Thickness(12, 8, 12, 10) };
     private readonly ContentControl _overlay = new() { Focusable = false };
     private readonly TextBox _input;
+    // v1.7: the composer's own parts, made once and never moved (a held mic keeps the mouse whatever redraws): the top
+    // (reply / edit chip, @ list, send tray: rebuilt), the row (box + recording bar · 📎 · Send / mic) and the voice line.
+    private readonly StackPanel _composerRoot = new();
+    private readonly StackPanel _composerTop = new();
+    private readonly Grid _composerRow = new();
+    private readonly ContentControl _attachHost = new() { Focusable = false, VerticalAlignment = VerticalAlignment.Bottom };
+    private readonly ContentControl _dropHost = new() { Focusable = false, Visibility = Visibility.Collapsed };
+    private readonly TextBlock _cantPost = Ui.Text("", 13, fg: "Z.Muted", wrap: true);
+    private Button? _send;
+    private MicButton? _mic;
+    private RecordingBar? _recording;
     private string _shown = "";
     private int _lastCount = -1;
     private string? _lastKey;
@@ -319,15 +330,58 @@ public sealed class TeamThreadView : UserControl
                 _input.Text = text;
             }
         });
+        _input.TextChanged += (_, _) =>
+        {
+            if (Model is { } vm)
+            {
+                RenderVoice(vm); // typing swaps the mic for Send, an empty box brings it back
+            }
+        };
+        _composerRow.ColumnDefinitions.Add(new ColumnDefinition());
+        _composerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _composerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        _composerRow.Children.Add(_input);
+        _attachHost.Margin = new Thickness(4, 0, 0, 2);
+        Grid.SetColumn(_attachHost, 1);
+        _composerRow.Children.Add(_attachHost);
+        _cantPost.TextAlignment = TextAlignment.Center;
+        _cantPost.Margin = new Thickness(8, 6, 8, 6);
+        _composerRoot.Children.Add(_composerTop);
+        _composerRoot.Children.Add(_composerRow);
+        _composer.Child = _composerRoot;
+        // v1.7 (CHAT-04): Esc while recording throws the note away (nothing is sent).
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && Model is { } vm && vm.IsRecording(vm.ChatOpen))
+            {
+                e.Handled = true;
+                vm.CancelVoice();
+            }
+        };
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition());
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.Children.Add(_scroll);
+        grid.Children.Add(_dropHost); // v1.7 (WA-03): the drop zone over the thread (chatDrop)
         Grid.SetRow(_composer, 1);
         grid.Children.Add(_composer);
         Grid.SetRowSpan(_overlay, 2);
         grid.Children.Add(_overlay);
         Content = grid;
+        // v1.7 (WA-03): drag files onto the thread, or paste a copied file or picture, and they wait in the send tray.
+        DropPaste.Wire(this, _dropHost, () => Model is { FilesOn: true, TeamEditing: null, ChatOpen: { } key } m && m.ThreadPosting.CanPost
+            && !m.IsRecording(key) ? DropPaste.Zone(DropPaste.ChatDropTitle(m.ThreadFirstName), DropPaste.ChatDropNote, DropPaste.PasteNote) : null,
+            files => DropInto(files));
+        DropPaste.WirePaste(_input, () => Model is { FilesOn: true, TeamEditing: null } m && m.ThreadPosting.CanPost,
+            () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(), files => DropInto(files));
+    }
+
+    private void DropInto(IReadOnlyList<string> files)
+    {
+        if (Model is { ChatOpen: { } key } m)
+        {
+            m.Attach(key, files);
+        }
     }
 
     public TrayModel? Model { get; set; }
@@ -412,6 +466,10 @@ public sealed class TeamThreadView : UserControl
             _keepFromBottom = null;
             _lastCount = lines.Count;
             _lastKey = m.ChatOpen;
+        }
+        else
+        {
+            RenderVoice(m); // a recording started, moved on or ended: only the composer's row changes
         }
     }
 
@@ -687,7 +745,7 @@ public sealed class TeamThreadView : UserControl
         Grid.SetColumn(column, 1);
         row.Children.Add(column);
         var said = msg.Deleted ? ChatEdits.DeletedText
-            : msg.File is { } f ? $"{ChatFiles.Preview(f.Name)}{(f.Caption is { Length: > 0 } c ? ". " + c : "")}"
+            : msg.File is { } f ? $"{ChatFiles.Preview(f)}{(f.Caption is { Length: > 0 } c ? ". " + c : "")}"
             : l.Upload is { } u ? $"{ChatFiles.Preview(u.FileName ?? "file")}{(u.Body.Length > 0 ? ". " + u.Body : "")}"
             : msg.Body;
         AutomationProperties.SetName(row, $"{l.Who}: {said}. {when}{(l.MentionsMe ? ". Mentions you" : "")}");
@@ -742,16 +800,18 @@ public sealed class TeamThreadView : UserControl
 
     private void BuildComposer(TrayModel m, bool canPost, string note)
     {
-        var stack = new StackPanel();
+        var stack = _composerTop;
+        stack.Children.Clear();
         if (!canPost)
         {
-            var n = Ui.Text(note, 13, fg: "Z.Muted", wrap: true);
-            n.TextAlignment = TextAlignment.Center;
-            n.Margin = new Thickness(8, 6, 8, 6);
-            stack.Children.Add(n);
-            _composer.Child = stack;
+            _cantPost.Text = note;
+            Inputs.Detach(_cantPost);
+            stack.Children.Add(_cantPost);
+            _composerRow.Visibility = Visibility.Collapsed;
+            RenderVoice(m);
             return;
         }
+        _composerRow.Visibility = Visibility.Visible;
         if (m.TeamEditing is { } editing)
         {
             var chip = new Grid { Margin = new Thickness(0, 0, 0, 8) };
@@ -796,32 +856,57 @@ public sealed class TeamThreadView : UserControl
         {
             stack.Children.Add(FileCard.SendTray(this, m, key));
         }
-        var row = new Grid();
-        row.ColumnDefinitions.Add(new ColumnDefinition());
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        Inputs.Detach(_input);
-        row.Children.Add(_input);
-        if (m.TeamEditing is null && key is not null && (m.FilesOn || drafts.Count > 0))
+        _attachHost.Content = m.TeamEditing is null && key is not null && (m.FilesOn || drafts.Count > 0) ? FileCard.AttachButton(this, m, key) : null;
+        if (_send is null)
         {
-            var attach = FileCard.AttachButton(this, m, key);
-            attach.Margin = new Thickness(4, 0, 0, 2);
-            Grid.SetColumn(attach, 1);
-            row.Children.Add(attach);
-        }
-        var send = Tv.Send(() =>
-        {
-            var text = _input.Text;
-            if (TrySendFile(m, text) || !string.IsNullOrWhiteSpace(text) && m.SendTeam(text))
+            _send = Tv.Send(() =>
             {
-                _input.Text = "";
-            }
-        }, m.TeamEditing is not null ? "Save changes" : "Send message", 40);
-        send.Margin = new Thickness(8, 0, 0, 2);
-        Grid.SetColumn(send, 2);
-        row.Children.Add(send);
-        stack.Children.Add(row);
-        _composer.Child = stack;
+                var text = _input.Text;
+                if (Model is { } sm && (TrySendFile(sm, text) || !string.IsNullOrWhiteSpace(text) && sm.SendTeam(text)))
+                {
+                    _input.Text = "";
+                }
+            }, "Send message", 40);
+            _send.Margin = new Thickness(8, 0, 0, 2);
+            Grid.SetColumn(_send, 2);
+            _composerRow.Children.Add(_send);
+        }
+        var aria = m.TeamEditing is not null ? "Save changes" : "Send message";
+        AutomationProperties.SetName(_send, aria);
+        _send.ToolTip = aria;
+        RenderVoice(m);
+    }
+
+    /// <summary>
+    /// v1.7 · CHAT-04 (WinChat chatVoice): the mic in Send's place while the box is empty (no edit, no picked files, files
+    /// on); while recording, the bar covers the box and 📎, and its line sits under the composer. Made once, never moved.
+    /// </summary>
+    private void RenderVoice(TrayModel m)
+    {
+        if (_mic is null)
+        {
+            _mic = new MicButton(m, () => Model?.ChatOpen) { Margin = new Thickness(8, 0, 0, 2) };
+            Grid.SetColumn(_mic, 2);
+            _composerRow.Children.Add(_mic);
+            _recording = new RecordingBar(m) { VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumnSpan(_recording, 2);
+            _composerRow.Children.Add(_recording);
+            _composerRoot.Children.Add(_recording.StatusLine);
+        }
+        var key = m.ChatOpen;
+        var recording = m.IsRecording(key);
+        var mic = recording || m.TeamEditing is null && m.ThreadPosting.CanPost && m.CanRecordVoice(key) && _input.Text.Length == 0
+            && m.Attached(key).Count == 0;
+        _mic.Visibility = mic ? Visibility.Visible : Visibility.Collapsed;
+        if (_send is not null)
+        {
+            _send.Visibility = mic ? Visibility.Collapsed : Visibility.Visible;
+        }
+        _recording!.Visibility = _recording.StatusLine.Visibility = recording ? Visibility.Visible : Visibility.Collapsed;
+        _input.Visibility = _attachHost.Visibility = recording ? Visibility.Hidden : Visibility.Visible;
+        _recording.To = m.ThreadFirstName;
+        _recording.Update();
+        _mic.Refresh();
     }
 
     /// <summary>v1.5 · Send with files in the open thread's send tray: they go, the typed text as the caption.</summary>

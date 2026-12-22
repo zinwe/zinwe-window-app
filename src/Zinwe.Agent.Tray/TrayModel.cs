@@ -40,9 +40,12 @@ public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)
 /// <param name="Details">v1.7: the sheet's Details (≤ 1000).</param>
 /// <param name="Source">v1.7: Make task's chat line (null for Add).</param>
 public sealed record NewTaskForm(string Title = "", string Due = "today", DateOnly? Date = null, IReadOnlyList<string>? Steps = null, int? EditId = null,
-    TimeOnly? Time = null, bool High = false, string Details = "", MakeTaskSource? Source = null)
+    TimeOnly? Time = null, bool High = false, string Details = "", MakeTaskSource? Source = null, IReadOnlyList<string>? Files = null)
 {
     public IReadOnlyList<string> StepList => Steps ?? [];
+
+    /// <summary>v1.7 · TASK-07: files from this PC to put on the task when it is saved (paths).</summary>
+    public IReadOnlyList<string> FileList => Files ?? [];
 }
 
 /// <summary>
@@ -1879,6 +1882,7 @@ public sealed partial class TrayModel : IDisposable
             {
                 SaveOwn(OwnTodos.AfterEdit(old, edited, TodoSharingOn, _todos?.MemberId));
             }
+            QueueSheetFiles(TaskList.FirstOrDefault(t => t.Id == id) ?? old, f.FileList); // v1.7 · TASK-07
             OpenCard = id;
             Sheet = Sheet.None;
             ShowSnack("Saved: " + title, [("OK", CloseSnack)]);
@@ -1891,7 +1895,9 @@ public sealed partial class TrayModel : IDisposable
             SentAt = Now, Steps = [.. f.StepList.Select(l => new TaskStep(l, false))],
             High = f.High, Details = Clip(f.Details, 1000), SourceKind = f.Source?.Kind, SourceId = f.Source?.Id, // v1.7 · TASK-04
         };
-        SaveOwn(TodoSharingOn ? OwnTodos.Share(added, _todos?.MemberId) : added);
+        var saved = TodoSharingOn ? OwnTodos.Share(added, _todos?.MemberId) : added;
+        SaveOwn(saved);
+        QueueSheetFiles(saved, f.FileList); // v1.7 · TASK-07: they wait for the task's server id
         if (!TaskBoard.InView(added, View, Now, null, Filter))
         {
             View = TaskBoard.ViewFor(added, Now); // show where it landed

@@ -68,6 +68,21 @@ public static class TaskFiles
     public const string AttachPhotos = "Photos";
     public const string RemoveText = "Remove";
 
+    /// <summary>The picker's filter for the task attach menu: Document (documents, or all files) or Photos (no videos, L38).</summary>
+    public static string PickerFilter(bool photos) => photos
+        ? "Photos|" + string.Join(";", ChatFiles.PhotoExtensions.Select(e => "*." + e))
+        : ChatFiles.PickerFilter(false);
+
+    /// <summary>"Opens while Karan’s PC is on" for someone else's file whose PC is off; "Not shared any more." once it is gone.</summary>
+    public static string? StateLine(ChatFile f, DateTimeOffset now)
+    {
+        if (f.State is { } state && !string.Equals(state, ChatFile.StateOk, StringComparison.OrdinalIgnoreCase))
+        {
+            return ChatFiles.NotSharedText;
+        }
+        return f.Mine != true && f.Available == false ? OpensWhileText(f.FirstName()) : null;
+    }
+
     public static string CountLabel(int n) => n == 1 ? "1 file" : n.ToString(CultureInfo.InvariantCulture) + " files";
 
     public static string SectionLabel(int n) => SectionTitle + " · " + n.ToString(CultureInfo.InvariantCulture);

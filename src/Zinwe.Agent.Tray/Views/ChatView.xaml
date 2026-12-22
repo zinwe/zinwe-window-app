@@ -22,6 +22,8 @@
         </ScrollViewer>
         <TextBlock x:Name="EmptyState" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center" TextAlignment="Center"
                    TextWrapping="Wrap" Margin="28,0" FontSize="12.5" Foreground="{DynamicResource Z.Muted}" Visibility="Collapsed" />
+        <!-- v1.7 (WA-03): the drop zone over the thread while a file is dragged in (WinChat chatDrop). -->
+        <ContentControl x:Name="DropHost" Grid.Row="1" Focusable="False" Visibility="Collapsed" Panel.ZIndex="5" />
         <Button x:Name="JumpButton" Grid.Row="1" Style="{StaticResource Z.JumpBtn}" HorizontalAlignment="Center" VerticalAlignment="Bottom"
                 Margin="0,0,0,10" Click="OnJump" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite">
             <StackPanel Orientation="Horizontal">
@@ -141,8 +143,13 @@
                                   StrokeThickness="2.2" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round" Width="16" Height="16"
                                   Stretch="Uniform" />
                         </Button>
+                        <!-- v1.7 (CHAT-04): the mic in place of Send while the box is empty, and the recording bar over the box. -->
+                        <ContentControl x:Name="MicHost" Grid.Column="4" Focusable="False" Margin="6,0,0,0" VerticalAlignment="Bottom" Visibility="Collapsed" />
+                        <ContentControl x:Name="RecordHost" Grid.Column="0" Grid.ColumnSpan="4" Focusable="False" VerticalAlignment="Center"
+                                        Visibility="Collapsed" />
                     </Grid>
                 </Border>
+                <ContentControl x:Name="VoiceLineHost" Focusable="False" Visibility="Collapsed" />
                 <TextBlock x:Name="SendError" FontSize="12" Foreground="{DynamicResource Z.RedText}" Margin="0,4,0,0" Visibility="Collapsed"
                            AutomationProperties.LiveSetting="Assertive" />
             </StackPanel>

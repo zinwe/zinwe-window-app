@@ -105,7 +105,7 @@ public sealed partial class TrayModel
             {
                 if (t.Mine)
                 {
-                    var d = OwnToDevice(t);
+                    var d = OwnToDevice(t) with { Attachments = OwnAttachments(t) }; // v1.7 · TASK-07
                     list.Add(new TaskItem(t.Id, d, Ctx(d, own: true), t));
                 }
                 else if (!RemoteOn && t.DeletedAt is null)

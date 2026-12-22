@@ -31,6 +31,25 @@ public partial class SheetView : UserControl
         Feedback.Closed += (_, _) => Model?.CloseSheet();
         IssueSlot.Content = Issue;
         Issue.Closed += (_, _) => Model?.CloseSheet();
+        // v1.7 · TASK-07 / WA-03: files dropped on the add-task sheet, or pasted into it, join its Files list.
+        NewTaskPanel.AllowDrop = true;
+        void Over(object sender, DragEventArgs e)
+        {
+            e.Effects = Model?.SheetFilesOn == true && DropPaste.DroppedFiles(e.Data) is not null ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+        }
+        NewTaskPanel.PreviewDragEnter += Over;
+        NewTaskPanel.PreviewDragOver += Over;
+        NewTaskPanel.PreviewDrop += (_, e) =>
+        {
+            if (Model is { SheetFilesOn: true } m && DropPaste.DroppedFiles(e.Data) is { } files)
+            {
+                e.Handled = true;
+                m.AddSheetFiles(files);
+            }
+        };
+        DropPaste.WirePaste(NewTaskPanel, () => Model?.SheetFilesOn == true, () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(),
+            files => Model?.AddSheetFiles(files));
         // v1.4.1: Ask for a day off, code-built, in the same slot pattern.
         if (IssueSlot.Parent is Panel slots)
         {
@@ -366,6 +385,14 @@ public partial class SheetView : UserControl
         foreach (var (high, label) in new[] { (false, "Normal"), (true, "High") })
         {
             NtPriority.Children.Add(Ui.Chip(label, f.High == high, () => m.SetForm(m.Form with { Title = NtTitle.Text, High = high })));
+        }
+        // v1.7 · TASK-07 (WinAddTodo addTaskFiles): Files (optional), redrawn only when the list changes.
+        NtFiles.Visibility = Show(m.SheetFilesOn);
+        var filesKey = string.Join("|", f.FileList);
+        if (m.SheetFilesOn && (NtFilesHost.Content is null || !Equals(NtFilesHost.Tag, filesKey)))
+        {
+            NtFilesHost.Tag = filesKey;
+            NtFilesHost.Content = TaskFilesView.SheetList(m);
         }
         NtCta.Content = words.Cta;
         NtCta.IsEnabled = NtTitle.Text.Trim().Length > 0 && !bad;

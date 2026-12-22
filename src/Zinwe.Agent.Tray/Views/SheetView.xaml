@@ -124,6 +124,13 @@
                             <Button x:Name="NtAddStep" Grid.Column="1" Style="{StaticResource Z.Btn}" Content="Add" Margin="6,0,0,0" IsEnabled="False"
                                     Click="OnAddStep" />
                         </Grid>
+                        <!-- v1.7 · TASK-07: Files (optional), from this PC (the task API and file sharing on) -->
+                        <StackPanel x:Name="NtFiles" Visibility="Collapsed">
+                            <TextBlock FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}" Margin="0,12,0,0">
+                                <Run Text="Files " /><Run Text="(optional)" FontWeight="Normal" Foreground="{DynamicResource Z.Muted}" />
+                            </TextBlock>
+                            <ContentControl x:Name="NtFilesHost" Focusable="False" />
+                        </StackPanel>
                         <!-- v1.7: Details (optional), up to 1000 characters -->
                         <TextBlock x:Name="NtDetailsLabel" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Z.Ink2}" Margin="0,12,0,0">
                             <Run Text="Details " /><Run Text="(optional)" FontWeight="Normal" Foreground="{DynamicResource Z.Muted}" />

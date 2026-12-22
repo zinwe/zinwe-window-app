@@ -81,12 +81,21 @@ internal static class TaskCardV2
             foot.Children.Add(who);
         }
         var key = it.Key;
+        // v1.7 · TASK-07 (WinTasks): the paperclip and the file count, before the chat count.
+        var counts = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        if (TaskFilesView.Clip(m.TaskFileCount(it)) is { } clip)
+        {
+            counts.Children.Add(clip);
+        }
         if (!it.Own && !thread)
         {
             var chat = m.TaskChatSummary(it);
-            var count = Tv.ChatCount(chat.Count, chat.Unread, () => m.OpenPanel(key, "chat"), compact: true);
-            Grid.SetColumn(count, 1);
-            foot.Children.Add(count);
+            counts.Children.Add(Tv.ChatCount(chat.Count, chat.Unread, () => m.OpenPanel(key, "chat"), compact: true));
+        }
+        if (counts.Children.Count > 0)
+        {
+            Grid.SetColumn(counts, 1);
+            foot.Children.Add(counts);
         }
         if (UndoButton.For(it, m, compact: true) is { } undo)
         {

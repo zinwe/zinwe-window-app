@@ -42,6 +42,21 @@ public partial class ChatView : UserControl
         {
             EmojiGrid.Children.Add(EmojiKey(emoji));
         }
+        // v1.7 (WA-03): drag files onto the chat, or paste a copied file or picture, and they wait in the send tray.
+        DropPaste.Wire(this, DropHost, () => Model is { FilesOn: true } m && !m.IsRecording(OutboxReply.AdminKey)
+            ? DropPaste.Zone(DropPaste.ChatDropTitle(m.OwnerFirst), DropPaste.ChatDropNote, DropPaste.PasteNote) : null,
+            files => Model?.Attach(OutboxReply.AdminKey, files));
+        DropPaste.WirePaste(Input, () => Model?.FilesOn == true, () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(),
+            files => Model?.Attach(OutboxReply.AdminKey, files));
+        // v1.7 (CHAT-04): Esc while recording throws the note away (nothing is sent).
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && Model is { } vm && vm.IsRecording(OutboxReply.AdminKey))
+            {
+                e.Handled = true;
+                vm.CancelVoice();
+            }
+        };
         // A click anywhere but the open list (or its button) closes the quick replies or the emoji.
         PreviewMouseDown += (_, e) =>
         {
@@ -98,6 +113,7 @@ public partial class ChatView : UserControl
         SendError.Text = m.SendError ?? "";
         SendError.Visibility = m.SendError is null ? Visibility.Collapsed : Visibility.Visible;
         RenderAttach(m);
+        RenderVoice(m);
 
         var rows = m.Thread;
         UpdateQuick(m, rows);
@@ -162,6 +178,43 @@ public partial class ChatView : UserControl
             }
         }
         SendButton.IsEnabled = drafts.Count > 0 || !string.IsNullOrWhiteSpace(Input.Text);
+    }
+
+    private MicButton? _mic;
+    private RecordingBar? _recording;
+
+    /// <summary>
+    /// v1.7 · CHAT-04 (WinChat chatVoice): the mic takes Send's place while the box is empty and nothing is picked (and
+    /// files can be sent); while recording, the bar covers the box, ⚡, 🙂 and 📎, and its line sits under the composer.
+    /// The mic and the bar are made once and never moved, so a held mic keeps the mouse whatever else redraws.
+    /// </summary>
+    private void RenderVoice(TrayModel m)
+    {
+        const string key = OutboxReply.AdminKey;
+        if (_mic is null)
+        {
+            _mic = new MicButton(m, () => OutboxReply.AdminKey);
+            MicHost.Content = _mic;
+            _recording = new RecordingBar(m);
+            RecordHost.Content = _recording;
+            VoiceLineHost.Content = _recording.StatusLine;
+        }
+        var recording = m.IsRecording(key);
+        var mic = recording || m.CanRecordVoice(key) && Input.Text.Length == 0 && m.Attached(key).Count == 0;
+        MicHost.Visibility = mic ? Visibility.Visible : Visibility.Collapsed;
+        SendButton.Visibility = mic ? Visibility.Collapsed : Visibility.Visible;
+        RecordHost.Visibility = VoiceLineHost.Visibility = recording ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var part in new UIElement[] { QuickButton, Input, EmojiButton })
+        {
+            part.Visibility = recording ? Visibility.Hidden : Visibility.Visible;
+        }
+        if (recording)
+        {
+            AttachButton.Visibility = Visibility.Hidden;
+        }
+        _recording!.To = m.OwnerFirst;
+        _recording.Update();
+        _mic.Refresh();
     }
 
     private void OnAttach(object sender, RoutedEventArgs e)
@@ -773,6 +826,10 @@ public partial class ChatView : UserControl
             Motion.Pop(SendButton);
         }
         SendButton.IsEnabled = ready;
+        if (Model is { } vm)
+        {
+            RenderVoice(vm); // typing swaps the mic for Send, an empty box brings it back
+        }
     }
 
     private void OnInputFocus(object sender, KeyboardFocusChangedEventArgs e)
