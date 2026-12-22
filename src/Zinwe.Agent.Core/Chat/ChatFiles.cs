@@ -458,11 +458,17 @@ public static class ChatFiles
     public static string Preview(string name) => "📎 " + name;
 
     /// <summary>
+    /// v1.7 (CHAT-04): the chat list's and a reply quote's words for a file: "Voice note · 0:14" for a voice note, else
+    /// "📎 name".
+    /// </summary>
+    public static string Preview(ChatFile f) => VoiceNotes.IsVoiceNote(f) ? VoiceNotes.PreviewText(f.DurationS) : Preview(f.Name);
+
+    /// <summary>
     /// What the chat list shows for a line: "📎 name" for a file line (the file's name, or the server's fallback body
     /// "📎 name (2.1 MB)" read back when the list sent no file), else the body.
     /// </summary>
     public static string PreviewLine(TeamMessage m) =>
-        m.File is { Name.Length: > 0 } f ? Preview(f.Name) : FallbackName(m.Body) is { } name ? Preview(name) : m.Body;
+        m.File is { Name.Length: > 0 } f ? Preview(f) : FallbackName(m.Body) is { } name ? Preview(name) : m.Body;
 
     /// <summary>The name in a fallback body "📎 Quote-Lumen.pdf (2.1 MB)\nFinal version", or null for any other text.</summary>
     public static string? FallbackName(string? body)

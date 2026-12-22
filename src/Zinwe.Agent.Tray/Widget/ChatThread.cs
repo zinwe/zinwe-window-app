@@ -50,7 +50,7 @@ public sealed record ThreadRow
             }
             if (File is { } f)
             {
-                return Zinwe.Agent.Core.Chat.ChatFiles.Preview(f.Name);
+                return Zinwe.Agent.Core.Chat.ChatFiles.Preview(f);
             }
             if (Upload is { } u)
             {

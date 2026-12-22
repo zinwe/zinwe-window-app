@@ -88,6 +88,13 @@ internal static class FileCard
     {
         var stack = new StackPanel { MinWidth = 200, MaxWidth = 264 };
         var state = m.DownloadOf(f);
+        if (VoiceNotes.IsVoiceNote(f) && (f.State is null || string.Equals(f.State, ChatFile.StateOk, StringComparison.OrdinalIgnoreCase))
+            && state is not { State: Core.Chat.FileState.Gone })
+        {
+            // v1.7 (CHAT-04): a voice note is the player (play / pause, bars, time, speed); while the sender's PC is off it
+            // says "Plays when {name}'s PC is on" (L34) instead of the grey "not shared" card.
+            return VoiceViews.Bubble(m, f, senderFirst, mine);
+        }
         if (!f.AvailableAt(m.Now) || state is { State: Core.Chat.FileState.Gone })
         {
             stack.Children.Add(NotShared(f.Name));

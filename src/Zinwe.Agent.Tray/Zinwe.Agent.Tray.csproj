@@ -44,6 +44,13 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- v1.7 (CHAT-04): voice notes. Windows ships no Opus encoder, and WebM Opus is what the web and phones record (L34).
+         Concentus is a pure managed Opus port (BSD-3, ~400 KB, no native DLL: the native opus.dll probe is turned off in
+         Audio\OpusCodec.cs). The WebM / Ogg containers are our own code in Core\Audio. -->
+    <PackageReference Include="Concentus" Version="2.2.3" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- v1.4: the view tests build the code-made cards, panel and chat views with sample data. -->
     <InternalsVisibleTo Include="Zinwe.Agent.Tray.Tests" />
   </ItemGroup>

@@ -112,6 +112,10 @@ public sealed partial class TrayModel
             }
             if (s is { State: FileState.Done, Path: { } path } && IsOurDownload(s.Id, path))
             {
+                if (Inside(path, VoiceCache))
+                {
+                    continue; // v1.7: a voice note fetched to play (PlayIfHere starts it)
+                }
                 if (_viewWhenDone.Remove(s.Id))
                 {
                     ShowPhoto(s.Id, path);
@@ -128,6 +132,7 @@ public sealed partial class TrayModel
                 ShowSnack(s.Error ?? ChatFiles.DownloadFailedText, [("OK", CloseSnack)]);
             }
         }
+        PlayIfHere();
         if (before?.Version != reply.Version || before is null)
         {
             Raise();

@@ -185,7 +185,7 @@ public static partial class ChatFeed
     {
         if (item.File is { Name.Length: > 0 } file)
         {
-            return Zinwe.Agent.Core.Chat.ChatFiles.Preview(file.Name); // v1.5: "📎 Quote-Lumen.pdf"
+            return Zinwe.Agent.Core.Chat.ChatFiles.Preview(file); // v1.5: "📎 Quote-Lumen.pdf"; v1.7: "Voice note · 0:14"
         }
         var (title, text) = Content(item, owner);
         var line = title.Length > 0 ? $"{title} — {text}" : text;
