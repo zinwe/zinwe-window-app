@@ -116,6 +116,39 @@ public static class PipePeers
     public static string? ClientImage(NamedPipeServerStream pipe) =>
         GetNamedPipeClientProcessId(pipe.SafePipeHandle, out var pid) && pid != 0 ? ImagePath((int)pid) : null;
 
+    /// <summary>
+    /// v1.7 (L74(1) review fix): the client's Windows session is the one in use (WTSActive: the console, or a connected
+    /// remote desktop). A tray in a disconnected session (another user switched away from, a closed RDP window) is not.
+    /// Null when Windows can't say (the caller then accepts, as before).
+    /// </summary>
+    public static bool? ClientSessionActive(NamedPipeServerStream pipe)
+    {
+        if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out var session))
+        {
+            return null;
+        }
+        if (!WTSQuerySessionInformation(IntPtr.Zero, session, WtsConnectStateClass, out var buffer, out var bytes))
+        {
+            return null;
+        }
+        try
+        {
+            return bytes >= 4 ? IsActiveSessionState(Marshal.ReadInt32(buffer)) : null;
+        }
+        finally
+        {
+            WTSFreeMemory(buffer);
+        }
+    }
+
+    /// <summary>WTS_CONNECTSTATE_CLASS: 0 = WTSActive; anything else (connected without a desktop, disconnected, …) is not in use.</summary>
+    public static bool IsActiveSessionState(int connectState) => connectState == 0;
+
+    /// <summary>The service's rule for "the tray window was shown": counted unless Windows says the client's session is not the one in use.</summary>
+    public static bool CountsAsShown(bool? clientSessionActive) => clientSessionActive != false;
+
+    private const int WtsConnectStateClass = 8; // WTS_INFO_CLASS.WTSConnectState
+
     /// <summary>The executable of the process serving <paramref name="pipe"/>, or null.</summary>
     public static string? ServerImage(NamedPipeClientStream pipe) =>
         GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid) && pid != 0 ? ImagePath((int)pid) : null;
@@ -218,6 +251,17 @@ public static class PipePeers
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint clientSessionId);
+
+    [DllImport("wtsapi32.dll", SetLastError = true, EntryPoint = "WTSQuerySessionInformationW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytesReturned);
+
+    [DllImport("wtsapi32.dll")]
+    private static extern void WTSFreeMemory(IntPtr memory);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, uint processId);

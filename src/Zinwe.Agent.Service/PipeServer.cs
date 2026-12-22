@@ -129,8 +129,9 @@ internal sealed partial class PipeServer(
                 }
                 else if (request.Type == PipeProtocol.RequestTypes.Shown)
                 {
-                    // v1.7 (L74(1)): the tray window was shown: the foreground trigger that ends a 4409 wait.
-                    var cut = live?.Shown() == true;
+                    // v1.7 (L74(1)): the tray window was shown: the foreground trigger that ends a 4409 wait. Only from a
+                    // tray in the session in use: a background or disconnected session's tray can't pull the socket back.
+                    var cut = PipePeers.CountsAsShown(PipePeers.ClientSessionActive(pipe)) && live?.Shown() == true;
                     await writer.WriteLineAsync(PipeProtocol.Serialize(new PipeProtocol.EnrollAck(cut, cut ? "reconnecting" : "ok")).AsMemory(), cts.Token);
                 }
                 else if (request.Type == PipeProtocol.RequestTypes.Todos)
