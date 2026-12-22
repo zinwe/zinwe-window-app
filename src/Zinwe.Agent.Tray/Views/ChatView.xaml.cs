@@ -47,7 +47,7 @@ public partial class ChatView : UserControl
             ? DropPaste.Zone(DropPaste.ChatDropTitle(m.OwnerFirst), DropPaste.ChatDropNote, DropPaste.PasteNote) : null,
             files => Model?.Attach(OutboxReply.AdminKey, files));
         DropPaste.WirePaste(Input, () => Model?.FilesOn == true, () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(),
-            files => Model?.Attach(OutboxReply.AdminKey, files));
+            files => Model?.Attach(OutboxReply.AdminKey, files), say => Model?.SayPaste(say));
         // v1.7 (CHAT-04): Esc while recording throws the note away (nothing is sent).
         PreviewKeyDown += (_, e) =>
         {

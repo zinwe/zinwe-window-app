@@ -61,6 +61,7 @@ internal sealed class VoiceBubble : Border
     private readonly TextBlock _speedText = Ui.Text("", 11.5, FontWeights.SemiBold, "Z.Ink2");
     private readonly TextBlock _note = Ui.Text("", 12, fg: "Z.Muted", wrap: true);
     private readonly Button _playButton;
+    private readonly Button _fix;
 
     public VoiceBubble(TrayModel m, ChatFile f, string? senderFirst, bool mine)
     {
@@ -73,7 +74,7 @@ internal sealed class VoiceBubble : Border
         MaxWidth = 264;
         Padding = new Thickness(0, 2, 0, 2);
         _play = new Border { Width = 34, Height = 34, CornerRadius = new CornerRadius(17) }.Res(BackgroundProperty, "Z.Orange");
-        _playButton = Tv.Bare(_play, () => _m.ToggleVoice(_f, _first, _mine), "Play voice note");
+        _playButton = Tv.Bare(_play, () => _m.ToggleVoice(_f, _first, _mine), VoiceNotes.PlayName);
         _speed = Tv.Bare(new Border { Padding = new Thickness(7, 2, 7, 2), CornerRadius = new CornerRadius(9), Child = _speedText }
             .Res(BackgroundProperty, "Z.Fill"), _m.NextVoiceSpeed, "Playback speed");
         _speed.Margin = new Thickness(6, 0, 0, 0);
@@ -96,8 +97,14 @@ internal sealed class VoiceBubble : Border
         stack.Children.Add(grid);
         _note.Margin = new Thickness(2, 6, 0, 0);
         stack.Children.Add(_note);
+        // "Download it instead": the usual download (or File Explorer on the member's own copy) when it can't play here.
+        _fix = Tv.Btn(VoiceNotes.DownloadText, false, () => _m.VoiceFixAction(_f, _first, _mine), VoiceNotes.DownloadText + " " + f.Name, compact: true);
+        _fix.HorizontalAlignment = HorizontalAlignment.Left;
+        _fix.Margin = new Thickness(0, 6, 0, 0);
+        stack.Children.Add(_fix);
         Child = stack;
-        AutomationProperties.SetName(this, VoiceNotes.PreviewText(f.DurationS));
+        // WinChat board aria: "Voice note from Priya, 0:14" (the member's own: "from you").
+        AutomationProperties.SetName(this, VoiceNotes.BubbleName(mine ? "you" : f.FirstName(senderFirst), f.DurationS));
         Update();
         // Ten times a second while it plays (bars and time), and on any change of the model (play, pause, the decode, a failure).
         Loaded += (_, _) =>
@@ -122,13 +129,20 @@ internal sealed class VoiceBubble : Border
             : Ui.Glyph(v.Playing ? VoiceViews.IcoPause : VoiceViews.IcoPlay, 14, "Z.OnOrange", 2.4);
         _play.Opacity = v.CanPlay ? 1 : 0.45;
         _playButton.IsEnabled = v.CanPlay && !v.Busy;
-        AutomationProperties.SetName(_playButton, v.Playing ? "Pause voice note" : "Play voice note");
+        AutomationProperties.SetName(_playButton, v.Playing ? VoiceNotes.PauseName : VoiceNotes.PlayName);
         _bars.Content = VoiceViews.Bars(_heights, VoiceNotes.PlayedBars(v.Position, v.Duration, BarCount), 22, "Z.Orange", "Z.Line2");
         _time.Text = VoiceNotes.PlayerTime(v.Position, v.Duration, v.Started);
         _speedText.Text = VoiceNotes.SpeedLabel(v.Speed);
         _speed.Visibility = v.Started ? Visibility.Visible : Visibility.Collapsed;
         _note.Text = v.Note ?? "";
         _note.Visibility = v.Note is null ? Visibility.Collapsed : Visibility.Visible;
+        _fix.Visibility = v.Fix == VoiceFix.None ? Visibility.Collapsed : Visibility.Visible;
+        var fixWords = v.Fix == VoiceFix.ShowOwn ? VoiceNotes.ShowInFolderText : VoiceNotes.DownloadText;
+        if (_fix.Content is not string current || current != fixWords)
+        {
+            _fix.Content = fixWords;
+            AutomationProperties.SetName(_fix, fixWords + " " + _f.Name);
+        }
     }
 }
 

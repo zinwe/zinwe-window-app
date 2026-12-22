@@ -48,6 +48,9 @@
          Concentus is a pure managed Opus port (BSD-3, ~400 KB, no native DLL: the native opus.dll probe is turned off in
          Audio\OpusCodec.cs). The WebM / Ogg containers are our own code in Core\Audio. -->
     <PackageReference Include="Concentus" Version="2.2.3" />
+    <!-- BSD-3 clause 2: binary redistributions reproduce the licence. Copied next to Concentus.dll, so the MSI (which takes
+         everything in the tray folder) ships it too. -->
+    <None Include="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

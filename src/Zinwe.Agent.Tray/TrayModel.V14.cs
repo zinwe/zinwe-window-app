@@ -622,7 +622,20 @@ public sealed partial class TrayModel
     public bool ChatAlone => TeamChatOn && Conversations.Count == 0 && (_chat?.People ?? []).All(p => p.MemberId == MeId);
 
     /// <summary>The open thread on Chat: null = the list, "admin" = the admin chat, "conv:N" / "direct:M" = a team thread.</summary>
-    public string? ChatOpen { get; private set; }
+    public string? ChatOpen
+    {
+        get => _chatOpen;
+        private set
+        {
+            if (_chatOpen != value)
+            {
+                _chatOpen = value;
+                VoiceFollowsChat(value); // v1.7: another chat (or the list) drops a note being recorded for this one
+            }
+        }
+    }
+
+    private string? _chatOpen;
 
     public ChatChip ChatFilter { get; private set; } = ChatChip.All;
     public string ChatQuery { get; private set; } = "";
@@ -753,6 +766,10 @@ public sealed partial class TrayModel
         if (ChatKeys.Parse(ChatOpen) is ("direct", var member)
             && Conversations.FirstOrDefault(c => !c.IsGroup && c.WithMemberId == member) is { } conv)
         {
+            if (VoiceKey == ChatOpen && Recorder is not null)
+            {
+                VoiceKey = conv.Key; // the same chat under its real key: the recording goes on
+            }
             ChatOpen = conv.Key;
         }
     }

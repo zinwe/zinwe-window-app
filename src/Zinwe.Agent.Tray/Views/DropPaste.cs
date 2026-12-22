@@ -24,6 +24,35 @@ internal static class DropPaste
     /// <summary>Pasted pictures are kept as long as a shared file is (30 days), then go.</summary>
     public static readonly TimeSpan KeepPasted = TimeSpan.FromDays(31);
 
+    /// <summary>
+    /// A copied picture bigger than this (50 megapixels: about 200 MB as pixels, far past any screen) is not pasted: its
+    /// PNG would take seconds and hundreds of MB to make. Save it as a file and add the file instead.
+    /// </summary>
+    public const long MaxPastePixels = 50_000_000;
+
+    public const string PictureTooBigText = "That picture is too big to paste. Save it as a file, then add the file.";
+    public const string PictureFailedText = "That picture couldn’t be pasted. Try again, or save it as a file and add the file.";
+
+    /// <summary>True when a picture this size is refused (<see cref="MaxPastePixels"/>).</summary>
+    public static bool TooBig(int width, int height) => (long)Math.Max(0, width) * Math.Max(0, height) > MaxPastePixels;
+
+    /// <summary>
+    /// A drag carries files (cheap: only the format is looked at). Used while the mouse moves, which raises DragOver many
+    /// times a second on the window's thread: checking every path there would stall the window on a slow or offline
+    /// network share. The paths are checked once, at the drop (<see cref="DroppedFiles"/>).
+    /// </summary>
+    public static bool HasFileDrop(IDataObject? data)
+    {
+        try
+        {
+            return data?.GetDataPresent(DataFormats.FileDrop) == true;
+        }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or InvalidOperationException or OutOfMemoryException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>The drop zone: a dashed orange frame over the thread or the task, an upload mark, the title and the notes.</summary>
     public static FrameworkElement Zone(string title, string note, string? second = null)
     {
@@ -91,7 +120,7 @@ internal static class DropPaste
         void Over(object sender, DragEventArgs e)
         {
             e.Handled = true;
-            if (DroppedFiles(e.Data) is null || zone() is not { } z)
+            if (!HasFileDrop(e.Data) || zone() is not { } z)
             {
                 e.Effects = DragDropEffects.None;
                 Hide();
@@ -131,7 +160,8 @@ internal static class DropPaste
     /// <paramref name="take"/> instead of the text box. Copied words paste as words, as before. <paramref name="folder"/> is
     /// where a pasted picture is saved.
     /// </summary>
-    public static void WirePaste(UIElement target, Func<bool> can, Func<string> folder, Action<IReadOnlyList<string>> take)
+    public static void WirePaste(UIElement target, Func<bool> can, Func<string> folder, Action<IReadOnlyList<string>> take,
+        Action<string>? say = null)
     {
         CommandManager.AddPreviewCanExecuteHandler(target, (_, e) =>
         {
@@ -148,10 +178,7 @@ internal static class DropPaste
                 && can() && HasFiles())
             {
                 e.Handled = true;
-                if (FromClipboard(folder()) is { Count: > 0 } files)
-                {
-                    take(files);
-                }
+                Paste(folder(), take, say);
             }
         };
         CommandManager.AddPreviewExecutedHandler(target, (_, e) =>
@@ -161,11 +188,97 @@ internal static class DropPaste
                 return;
             }
             e.Handled = true;
-            if (FromClipboard(folder()) is { Count: > 0 } files)
-            {
-                take(files);
-            }
+            Paste(folder(), take, say);
         });
+    }
+
+    /// <summary>The last picture save started off the window's thread (tests wait on it).</summary>
+    internal static Task? LastPictureSave { get; private set; }
+
+    /// <summary>
+    /// Copied files go to <paramref name="take"/> at once. A copied picture is checked for size here, then made into a
+    /// PNG off the window's thread (a big screenshot takes a while to encode), and handed on when it is saved. A refusal
+    /// or a failure is said through <paramref name="say"/>.
+    /// </summary>
+    public static void Paste(string folder, Action<IReadOnlyList<string>> take, Action<string>? say)
+    {
+        var (files, image, problem) = ReadClipboard();
+        if (problem is not null)
+        {
+            say?.Invoke(problem);
+            return;
+        }
+        if (files is { Count: > 0 })
+        {
+            take(files);
+            return;
+        }
+        if (image is null)
+        {
+            return;
+        }
+        var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+        LastPictureSave = Task.Run(() => SavePicture(image, folder)).ContinueWith(t =>
+        {
+            var path = t.IsCompletedSuccessfully ? t.Result : null;
+            dispatcher.BeginInvoke(() =>
+            {
+                if (path is not null)
+                {
+                    take([path]);
+                }
+                else
+                {
+                    say?.Invoke(PictureFailedText);
+                }
+            });
+        }, TaskScheduler.Default);
+    }
+
+    /// <summary>
+    /// What the clipboard holds: files, or a picture ready to save on another thread (frozen), or the words of a refusal
+    /// (too big, or Windows ran out of memory handing it over).
+    /// </summary>
+    internal static (IReadOnlyList<string>? Files, BitmapSource? Image, string? Problem) ReadClipboard()
+    {
+        try
+        {
+            if (Clipboard.ContainsFileDropList())
+            {
+                return ([.. Clipboard.GetFileDropList().Cast<string>().Where(File.Exists)], null, null);
+            }
+            if (Clipboard.GetImage() is not { } image)
+            {
+                return (null, null, null);
+            }
+            return Ready(image);
+        }
+        catch (OutOfMemoryException)
+        {
+            return (null, null, PictureTooBigText);
+        }
+        catch (Exception e) when (e is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
+        {
+            return (null, null, null); // the clipboard is busy with another app: nothing pasted
+        }
+    }
+
+    /// <summary>A picture checked for size and frozen, so another thread may encode it; or the refusal.</summary>
+    internal static (IReadOnlyList<string>? Files, BitmapSource? Image, string? Problem) Ready(BitmapSource image)
+    {
+        if (TooBig(image.PixelWidth, image.PixelHeight))
+        {
+            return (null, null, PictureTooBigText);
+        }
+        if (!image.IsFrozen)
+        {
+            if (!image.CanFreeze)
+            {
+                image = new WriteableBitmap(image); // a copy that can be frozen
+            }
+            image.Freeze();
+        }
+        return (null, image, null);
     }
 
     /// <summary>The clipboard holds files or a picture, and no words (words paste as words).</summary>
@@ -179,27 +292,6 @@ internal static class DropPaste
         {
             return false;
         }
-    }
-
-    /// <summary>The copied files, or the copied picture saved into <paramref name="folder"/>. Empty when neither can be had.</summary>
-    public static IReadOnlyList<string> FromClipboard(string folder)
-    {
-        try
-        {
-            if (Clipboard.ContainsFileDropList())
-            {
-                return [.. Clipboard.GetFileDropList().Cast<string>().Where(File.Exists)];
-            }
-            if (Clipboard.GetImage() is { } image && SavePicture(image, folder) is { } path)
-            {
-                return [path];
-            }
-        }
-        catch (Exception e) when (e is System.Runtime.InteropServices.ExternalException or InvalidOperationException)
-        {
-            // the clipboard is busy with another app: nothing pasted
-        }
-        return [];
     }
 
     /// <summary>A pasted picture as "Pasted picture 2026-12-22 13.05.12.png" in <paramref name="folder"/> (old ones swept). Null on failure.</summary>
@@ -224,7 +316,7 @@ internal static class DropPaste
             return path;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or InvalidOperationException
-            or ArgumentException)
+            or ArgumentException or OutOfMemoryException)
         {
             return null;
         }

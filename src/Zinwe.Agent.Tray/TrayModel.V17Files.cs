@@ -24,6 +24,9 @@ public sealed partial class TrayModel
     /// <summary>Where pasted pictures are saved (the member's own widget folder; kept 30 days, like a shared file).</summary>
     public string PastedFolder => Path.Combine(_widgetDir, "pasted");
 
+    /// <summary>A paste that was refused or failed (a picture too big, out of memory): said once in the snack.</summary>
+    public void SayPaste(string text) => ShowSnack(text, [("OK", CloseSnack)]);
+
     /// <summary>The open thread's person (first name) or group, for "Drop files to send to Ananya" and the recording line.</summary>
     public string ThreadFirstName => OpenConversation is { IsGroup: true } g ? g.Name : First(ThreadHeader.Title);
 
@@ -43,7 +46,10 @@ public sealed partial class TrayModel
     /// <summary>Files can be added to this task from this PC now (files on, the task open).</summary>
     public bool CanAddTaskFiles(TaskItem it) => FilesOn && TaskFilesShown(it) && !TeamTaskEngine.IsFinished(it.Task);
 
-    /// <summary>The task's files, without the ones this member is taking off.</summary>
+    /// <summary>
+    /// The task's files, without the ones this member is taking off. A take-off the backend refused (403, a 4xx) does not
+    /// hide its file: the file is still on the task, and its row says so with Retry and ✕ (<see cref="RefusedDetach"/>).
+    /// </summary>
     public IReadOnlyList<ChatFile> TaskFilesOf(TaskItem it)
     {
         var files = it.Task.Attachments ?? [];
@@ -51,10 +57,17 @@ public sealed partial class TrayModel
         {
             return files;
         }
-        var leaving = PendingFileItems(key).Where(i => i.Action == TaskFiles.Detach && i.FileId is not null)
+        var leaving = PendingFileItems(key).Where(i => i.Action == TaskFiles.Detach && i.FileId is not null && !i.Refused)
             .Select(i => i.FileId!).ToHashSet(StringComparer.OrdinalIgnoreCase);
         return leaving.Count == 0 ? files : [.. files.Where(f => !leaving.Contains(f.Id))];
     }
+
+    /// <summary>The refused take-off of <paramref name="f"/> from this task, if the backend turned one down (null otherwise).</summary>
+    public OutboxReply? RefusedDetach(TaskItem it, ChatFile f) =>
+        TaskFileKey(it) is { } key
+            ? PendingFileItems(key).LastOrDefault(i => i.Action == TaskFiles.Detach && i.Refused
+                && string.Equals(i.FileId, f.Id, StringComparison.OrdinalIgnoreCase))
+            : null;
 
     /// <summary>Files on their way to the task (being prepared, queued, or failed), oldest first.</summary>
     public IReadOnlyList<OutboxReply> TaskUploads(TaskItem it) =>
@@ -232,7 +245,11 @@ public sealed partial class TrayModel
         return true;
     }
 
-    public void RemoveSheetFile(string path) => SetForm(Form with { Files = [.. Form.FileList.Where(p => !string.Equals(p, path, StringComparison.OrdinalIgnoreCase))] });
+    public void RemoveSheetFile(string path)
+    {
+        SetForm(Form with { Files = [.. Form.FileList.Where(p => !string.Equals(p, path, StringComparison.OrdinalIgnoreCase))] });
+        ForgetPasted(path); // a pasted picture taken off the sheet isn't kept
+    }
 
     /// <summary>After the sheet saved own task <paramref name="t"/>: its files go to the service (they wait for its server id).</summary>
     private void QueueSheetFiles(MemberTask t, IReadOnlyList<string> files)

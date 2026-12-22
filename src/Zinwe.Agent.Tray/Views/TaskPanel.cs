@@ -246,7 +246,7 @@ internal static class TaskPanel
                 {
                     m.AttachToTask(now, files);
                 }
-            });
+            }, m.SayPaste);
         }
         return card;
     }

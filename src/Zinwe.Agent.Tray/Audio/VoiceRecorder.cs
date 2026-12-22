@@ -44,6 +44,20 @@ public sealed class VoiceRecorder : IDisposable
         }
     }
 
+    /// <summary>The loudest 50 ms so far (0…1): still 0 after a second or two = the mic gives nothing (muted, or blocked).</summary>
+    public double PeakLevel
+    {
+        get
+        {
+            lock (_lock)
+            {
+                return _peak;
+            }
+        }
+    }
+
+    private double _peak;
+
     /// <summary>The level of each block so far (0…1), newest last.</summary>
     public IReadOnlyList<double> Levels
     {
@@ -75,7 +89,9 @@ public sealed class VoiceRecorder : IDisposable
             _encoder.Add(block.AsSpan(0, room));
             for (var at = 0; at < room; at += OpusCodec.Rate / 20)
             {
-                _levels.Add(VoiceNotes.Level(block.AsSpan(at, Math.Min(OpusCodec.Rate / 20, room - at))));
+                var level = VoiceNotes.Level(block.AsSpan(at, Math.Min(OpusCodec.Rate / 20, room - at)));
+                _levels.Add(level);
+                _peak = Math.Max(_peak, level);
             }
             Capped = _encoder.Samples >= MaxSamples;
         }
@@ -119,6 +135,15 @@ public sealed class VoiceRecorder : IDisposable
             _encoder = null;
         }
     }
+
+    /// <summary>
+    /// Let go of the microphone now and keep what was recorded (at the 2-minute cap: nothing more is taken, so the mic and
+    /// Windows' "in use" icon go at once, while the bar still offers Send and Cancel). Call on the window's thread.
+    /// </summary>
+    public void ReleaseMic() => StopCapture();
+
+    /// <summary>The mic is still open.</summary>
+    public bool Listening => _started;
 
     private void StopCapture()
     {

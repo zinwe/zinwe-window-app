@@ -519,10 +519,11 @@ public sealed class V17VoiceTests : IDisposable
             Pump(model.LastVoiceDecode);
             Assert.Equal(VoiceNotes.CantPlayText, model.VoiceViewOf(f, null, true).Note);
 
-            // Our own copy gone from this PC: it can't play here either.
+            // Our own note that this PC doesn't share (recorded on the member's other PC; "mine" is per member, not per PC):
+            // it is fetched from that PC like anyone's (review win-n4n6 finding 2), never "can't play".
             var gone = Voice(id: "c1b2c3d4-1d4b-4c55-9a77-0b1f3c2d4e5f", mine: true);
             model.ToggleVoice(gone, null, mine: true);
-            Assert.Equal(VoiceNotes.CantPlayText, model.VoiceViewOf(gone, null, true).Note);
+            Assert.Null(model.VoiceViewOf(gone, null, true).Note);
         });
     }
 

@@ -77,6 +77,10 @@ internal static class TaskFilesView
         name.ToolTip = f.Name;
         texts.Children.Add(name);
         var download = m.DownloadOf(f);
+        if (m.RefusedDetach(it, f) is { } refused)
+        {
+            return RefusedRow(m, f, refused, texts, grid);
+        }
         var line = stateLine ?? (download is { Busy: true }
             ? download.State == Core.Chat.FileState.Waiting ? TaskFiles.OpensWhileText(f.FirstName()) : "Downloading…"
             : TaskFiles.Meta(f));
@@ -98,6 +102,29 @@ internal static class TaskFilesView
             x.Margin = new Thickness(4, 0, 0, 0);
             tools.Children.Add(x);
         }
+        Grid.SetColumn(tools, 2);
+        grid.Children.Add(tools);
+        var card = Card(grid);
+        AutomationProperties.SetName(card, f.Name + ", " + line);
+        return card;
+    }
+
+    /// <summary>
+    /// A file the member tried to take off the task and the backend refused: it is still on the task. The row says why
+    /// (the backend's words, or "Couldn't remove it from the task."), with Retry and ✕ (keep it on the task, stop trying).
+    /// </summary>
+    private static FrameworkElement RefusedRow(TrayModel m, ChatFile f, OutboxReply refused, StackPanel texts, Grid grid)
+    {
+        var line = string.IsNullOrWhiteSpace(refused.Error) ? TaskFiles.NotRemovedText : refused.Error!;
+        var status = Ui.Text(line, 12, FontWeights.SemiBold, "Z.RedText", wrap: true);
+        texts.Children.Add(status);
+        Grid.SetColumn(texts, 1);
+        grid.Children.Add(texts);
+        var tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var retry = Tv.Btn("Retry", true, () => m.RetryFile(refused), "Retry removing " + f.Name, compact: true);
+        retry.Margin = new Thickness(8, 0, 4, 0);
+        tools.Children.Add(retry);
+        tools.Children.Add(Tv.Icon(Tv.IcoX, () => m.RemoveFile(refused), TaskFiles.KeepOnTaskText + " " + f.Name, "Transparent", 11, "Z.Ink2", 2.4));
         Grid.SetColumn(tools, 2);
         grid.Children.Add(tools);
         var card = Card(grid);

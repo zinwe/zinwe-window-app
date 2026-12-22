@@ -124,6 +124,7 @@ internal sealed partial class TrayIcon : IDisposable
         _model.OpenRequested += ShowStatus;
         _model.Changed += UpdateGlyph;
         _model.Start();
+        _ = Task.Run(_model.SweepVoiceAndPasted); // v1.7: old recordings, decoded notes and pasted pictures go at start
 
         // Toast for any message that arrives, regardless of whether the widget is open.
         _watcher.NewItems += OnNewNotifications;

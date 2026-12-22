@@ -133,6 +133,7 @@ public sealed partial class TrayModel
             }
         }
         PlayIfHere();
+        SweepUnsharedIfWanted();
         if (before?.Version != reply.Version || before is null)
         {
             Raise();
@@ -268,6 +269,10 @@ public sealed partial class TrayModel
             {
                 drafts.Remove(draft);
             }
+        }
+        if (draft is not null)
+        {
+            ForgetPasted(draft.Path); // v1.7: a pasted picture never sent isn't kept
         }
         Raise();
     }

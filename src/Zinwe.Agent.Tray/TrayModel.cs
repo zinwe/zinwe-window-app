@@ -379,6 +379,7 @@ public sealed partial class TrayModel : IDisposable
     {
         Status = await AgentPipeClient.GetStatusAsync(TimeSpan.FromSeconds(3));
         StatusKnown = true;
+        VoiceAfterStatus(); // v1.7: no recording while signed out or removed; voice files follow the PC
         _pick.Observe(Status?.Picture);
         if (Status?.NoticeVersion is { } notice)
         {
@@ -650,6 +651,10 @@ public sealed partial class TrayModel : IDisposable
 
     public void Go(Tab tab)
     {
+        if (tab != Tab.Chat && Recorder is not null)
+        {
+            CancelVoice(raise: false); // v1.7: leaving the chat drops a note being recorded
+        }
         Tab = tab;
         Push = Push.None;
         Sheet = Sheet.None;
@@ -673,6 +678,10 @@ public sealed partial class TrayModel : IDisposable
 
     public void Open(Push push)
     {
+        if (push != Push.None && Recorder is not null)
+        {
+            CancelVoice(raise: false); // a page over the chat: the note being recorded is dropped
+        }
         Push = push;
         Sheet = Sheet.None;
         WorkMenuOpen = false;
@@ -1010,6 +1019,10 @@ public sealed partial class TrayModel : IDisposable
     /// <summary>The window was tucked away: close what was open, keep the day safe.</summary>
     public void OnHidden()
     {
+        if (Recorder is not null)
+        {
+            CancelVoice(raise: false); // v1.7: the mic never stays open behind a hidden window (nothing is sent)
+        }
         Sheet = Sheet.None;
         WorkMenuOpen = false;
         CommitPendingEnd();
@@ -2357,6 +2370,8 @@ public sealed partial class TrayModel : IDisposable
 
     public void Dispose()
     {
+        Recorder?.Dispose(); // v1.7: never leave the mic open
+        Recorder = null;
         _tick.Stop();
         _statusTimer.Stop();
         CommitPendingEnd();

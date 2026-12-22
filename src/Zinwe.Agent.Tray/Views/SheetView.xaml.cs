@@ -35,7 +35,7 @@ public partial class SheetView : UserControl
         NewTaskPanel.AllowDrop = true;
         void Over(object sender, DragEventArgs e)
         {
-            e.Effects = Model?.SheetFilesOn == true && DropPaste.DroppedFiles(e.Data) is not null ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Effects = Model?.SheetFilesOn == true && DropPaste.HasFileDrop(e.Data) ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
         }
         NewTaskPanel.PreviewDragEnter += Over;
@@ -49,7 +49,7 @@ public partial class SheetView : UserControl
             }
         };
         DropPaste.WirePaste(NewTaskPanel, () => Model?.SheetFilesOn == true, () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(),
-            files => Model?.AddSheetFiles(files));
+            files => Model?.AddSheetFiles(files), say => Model?.SayPaste(say));
         // v1.4.1: Ask for a day off, code-built, in the same slot pattern.
         if (IssueSlot.Parent is Panel slots)
         {

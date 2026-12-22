@@ -373,7 +373,7 @@ public sealed class TeamThreadView : UserControl
             && !m.IsRecording(key) ? DropPaste.Zone(DropPaste.ChatDropTitle(m.ThreadFirstName), DropPaste.ChatDropNote, DropPaste.PasteNote) : null,
             files => DropInto(files));
         DropPaste.WirePaste(_input, () => Model is { FilesOn: true, TeamEditing: null } m && m.ThreadPosting.CanPost,
-            () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(), files => DropInto(files));
+            () => Model?.PastedFolder ?? System.IO.Path.GetTempPath(), files => DropInto(files), say => Model?.SayPaste(say));
     }
 
     private void DropInto(IReadOnlyList<string> files)

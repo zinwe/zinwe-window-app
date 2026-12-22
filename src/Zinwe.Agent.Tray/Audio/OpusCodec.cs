@@ -2,6 +2,7 @@ using System.IO;
 using Concentus;
 using Concentus.Enums;
 using Zinwe.Agent.Core.Audio;
+using Zinwe.Agent.Core.Chat;
 
 namespace Zinwe.Agent.Tray.Audio;
 
@@ -34,6 +35,9 @@ public static class OpusCodec
 
         public Encoder()
         {
+            // Set here too: making an Encoder touches no static member of OpusCodec (Rate is a constant), so the static
+            // constructor above may not have run yet, and Concentus would probe for a native opus.dll (on the PATH).
+            OpusCodecFactory.AttemptToUseNativeLibrary = false;
             _opus = OpusCodecFactory.CreateEncoder(Rate, 1, OpusApplication.OPUS_APPLICATION_VOIP);
             _opus.Bitrate = Bitrate;
             _opus.UseVBR = true;
@@ -99,15 +103,24 @@ public static class OpusCodec
         return e.Finish();
     }
 
-    /// <summary>Opus packets to interleaved 48 kHz PCM, the pre-skip dropped. A bad packet plays as silence.</summary>
+    /// <summary>
+    /// Opus packets to interleaved 48 kHz PCM, the pre-skip dropped. A bad packet plays as silence. Never more than
+    /// <see cref="VoiceNotes.MaxDecodeSeconds"/> of sound (plus the pre-skip) is made, whatever the packets say: a crafted
+    /// file of tiny packets each claiming 120 ms would otherwise grow thousands of times its size in memory.
+    /// </summary>
     public static short[] Decode(OpusStream stream)
     {
         var channels = Math.Clamp(stream.Channels, 1, 2);
         var decoder = OpusCodecFactory.CreateDecoder(Rate, channels);
-        var output = new List<short>(stream.Packets.Count * FrameSamples * channels);
+        var cap = (long)((VoiceNotes.MaxDecodeSeconds * Rate + Math.Max(0, stream.PreSkip)) * channels);
+        var output = new List<short>((int)Math.Min(cap, (long)stream.Packets.Count * FrameSamples * channels));
         var buffer = new short[MaxFrame * channels];
         foreach (var packet in stream.Packets)
         {
+            if (output.Count >= cap)
+            {
+                break;
+            }
             int got;
             try
             {
@@ -118,7 +131,7 @@ public static class OpusCodec
                 got = Math.Min(OpusStream.SamplesIn(packet), MaxFrame);
                 Array.Clear(buffer);
             }
-            output.AddRange(buffer.AsSpan(0, Math.Max(0, got) * channels));
+            output.AddRange(buffer.AsSpan(0, (int)Math.Min(Math.Max(0, got) * channels, cap - output.Count)));
         }
         var skip = Math.Min(output.Count, Math.Max(0, stream.PreSkip) * channels);
         return output.GetRange(skip, output.Count - skip).ToArray();
@@ -133,9 +146,13 @@ public static class OpusCodec
         byte[] bytes;
         try
         {
+            if (new FileInfo(path).Length > VoiceNotes.MaxPlayBytes)
+            {
+                return null; // bigger than any 2-minute note: not read into memory (it can still be downloaded as a file)
+            }
             bytes = File.ReadAllBytes(path);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return null;
         }
@@ -144,9 +161,9 @@ public static class OpusCodec
         {
             return (path, 0);
         }
-        if (AudioFiles.ReadOpus(bytes) is not { Packets.Count: > 0 } opus)
+        if (AudioFiles.ReadOpus(bytes) is not { Packets.Count: > 0 } opus || opus.Seconds > VoiceNotes.MaxStreamSeconds)
         {
-            return null;
+            return null; // not Opus, or packets that say far more than 2 minutes: never decoded
         }
         try
         {
