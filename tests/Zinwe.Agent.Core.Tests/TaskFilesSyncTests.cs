@@ -166,4 +166,94 @@ public sealed class TaskFilesSyncTests : IDisposable
         await sync.SyncAsync("tok", CancellationToken.None);
         Assert.Equal(2, TaskGets().Count);
     }
+    // ---- Review win-n4n6 (wave 10) finding 3: a delta walk alone never heals a missed row ----------------------------------
+
+    [Fact]
+    public async Task Own_tasks_read_while_the_plan_had_tasks_off_heal_by_a_full_read_once_the_list_has_an_unknown_task()
+    {
+        // Plan off: the task API answers results: [] with a server_time (views_tasks.py), so a delta walk would never
+        // hear of the task again. The legacy list still has it: after MissingRecheck the whole list is read once more.
+        var answers = new Queue<HttpResponseMessage>([
+            FakeBackend.Json(HttpStatusCode.OK, Page("")),
+            FakeBackend.Json(HttpStatusCode.OK, Page("", "2026-12-10T10:05:00Z")),
+            FakeBackend.Json(HttpStatusCode.OK, Page(Own(3, File("f1", "PO.pdf")), "2026-12-10T10:35:00Z")),
+            FakeBackend.Json(HttpStatusCode.OK, Page("", "2026-12-10T10:40:00Z")),
+        ]);
+        _backend.Respond = r => r.Path == TasksPath ? answers.Dequeue() : FakeBackend.Json(HttpStatusCode.OK, TodoList);
+        var sync = Todos();
+
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Null(sync.Snapshot.Todos!.Single().Attachments);
+        _now += TodoSync.ExtrasEvery; // 10:05: too soon for another full read, a delta as before
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Contains("changed_since=", TaskGets()[1].Query, StringComparison.Ordinal);
+
+        _now = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero) + TodoSync.MissingRecheck; // the plan is back on
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain("changed_since=", TaskGets()[2].Query, StringComparison.Ordinal);
+        Assert.Equal("PO.pdf", sync.Snapshot.Todos!.Single().Attachments!.Single().Name);
+
+        _now += TodoSync.ExtrasEvery; // known now: back to deltas
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Contains("changed_since=", TaskGets()[3].Query, StringComparison.Ordinal);
+        Assert.Equal("PO.pdf", sync.Snapshot.Todos!.Single().Attachments!.Single().Name);
+    }
+
+    [Fact]
+    public async Task Own_tasks_are_read_in_full_once_a_day_even_when_every_row_is_known()
+    {
+        var gets = 0;
+        _backend.Respond = r => r.Path == TasksPath
+            ? FakeBackend.Json(HttpStatusCode.OK, Page(Own(3 + gets++, File("f1", "PO.pdf"))))
+            : FakeBackend.Json(HttpStatusCode.OK, TodoList);
+        var sync = Todos();
+        await sync.SyncAsync("tok", CancellationToken.None);
+        for (var i = 0; i < 3; i++)
+        {
+            _now += TodoSync.ExtrasEvery;
+            await sync.SyncAsync("tok", CancellationToken.None);
+        }
+        Assert.All(TaskGets().Skip(1), g => Assert.Contains("changed_since=", g.Query, StringComparison.Ordinal));
+
+        _now = new DateTimeOffset(2026, 12, 10, 10, 0, 0, TimeSpan.Zero) + TodoSync.FullEvery;
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain("changed_since=", TaskGets()[^1].Query, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Assigned_task_files_missed_while_off_heal_by_a_full_read_and_daily_anyway()
+    {
+        const string legacy = """
+            [{"id": 41, "title": "Book the meeting room", "status": "sent", "updated_at": "2026-12-10T09:00:00Z"}]
+            """;
+        var answers = new Queue<HttpResponseMessage>([
+            FakeBackend.Json(HttpStatusCode.OK, Page("")), // plan off: nothing, but a server_time
+            FakeBackend.Json(HttpStatusCode.OK, Page("", "2026-12-10T10:05:00Z")),
+            FakeBackend.Json(HttpStatusCode.OK, Page("""{"id": 41, "rev": 2, "kind": "assigned", "attachments": [""" + File("f9", "Plan.pdf") + "]}", "2026-12-10T10:30:00Z")),
+            FakeBackend.Json(HttpStatusCode.OK, Page("", "2026-12-10T10:35:00Z")),
+            FakeBackend.Json(HttpStatusCode.OK, Page("""{"id": 41, "rev": 2, "kind": "assigned", "attachments": [""" + File("f9", "Plan.pdf") + "]}", "2026-12-11T10:30:00Z")),
+        ]);
+        _backend.Respond = r => r.Path == TasksPath ? answers.Dequeue() : FakeBackend.Json(HttpStatusCode.OK, legacy);
+        var sync = new TaskSync(_backend.Client(), new MessageOutbox(_dir.Path), NullLogger<TaskSync>.Instance, null, () => _now);
+        var start = _now;
+
+        await sync.SyncAsync("tok", CancellationToken.None);
+        _now += TaskSync.FilesEvery;
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Contains("changed_since=", TaskGets()[1].Query, StringComparison.Ordinal);
+        Assert.Null(sync.Snapshot.Tasks!.Single().Attachments);
+
+        _now = start + TodoSync.MissingRecheck; // task 41 is in the list, not in the files map: read everything
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain("changed_since=", TaskGets()[2].Query, StringComparison.Ordinal);
+        Assert.Equal("Plan.pdf", sync.Snapshot.Tasks!.Single().Attachments!.Single().Name);
+
+        _now += TaskSync.FilesEvery;
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.Contains("changed_since=", TaskGets()[3].Query, StringComparison.Ordinal);
+
+        _now = start + TodoSync.MissingRecheck + TodoSync.FullEvery;
+        await sync.SyncAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain("changed_since=", TaskGets()[4].Query, StringComparison.Ordinal);
+    }
 }

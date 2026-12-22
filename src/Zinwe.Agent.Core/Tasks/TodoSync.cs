@@ -31,6 +31,19 @@ public sealed class TodoSync
     /// <summary>v1.7: with nothing sent and no live wake, the task API's parts are read again this often (live off: changes from the web or phone).</summary>
     public static readonly TimeSpan ExtrasEvery = TimeSpan.FromMinutes(5);
 
+    /// <summary>
+    /// v1.7 (L74(3) review fix): a <c>changed_since</c> walk only ever hears of rows that changed, so a row missed once
+    /// would never heal (a plan off then on answers <c>results: []</c> with a <c>server_time</c> while off). The whole list
+    /// is read again this often anyway.
+    /// </summary>
+    public static readonly TimeSpan FullEvery = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// v1.7: the legacy list holds a task the task API's map doesn't (a missed row): read the whole list again, at most
+    /// this often (a task the API never lists would otherwise cost a full read every round).
+    /// </summary>
+    public static readonly TimeSpan MissingRecheck = TimeSpan.FromMinutes(30);
+
     /// <summary>v1.7: after a task API failure (network, 429, 5xx) only the legacy calls run for this long.</summary>
     public static readonly TimeSpan ApiBackoff = TimeSpan.FromMinutes(1);
 
@@ -59,6 +72,9 @@ public sealed class TodoSync
     private DateTimeOffset _extrasAt = DateTimeOffset.MinValue;
     // L74(3) · the server_time of the last task API answer: the next refresh asks only for what changed since (C31/C33).
     private DateTimeOffset? _extrasSince;
+    // When the task API was last read in full (no changed_since), and whether the next read must be full.
+    private DateTimeOffset _extrasFullAt = DateTimeOffset.MinValue;
+    private bool _extrasFullWanted;
     // TASK-07 · client_id → server id, for files put on an own task (read from the file loop's thread).
     private volatile Dictionary<string, long> _ids = new(StringComparer.Ordinal);
     private volatile bool _filesWanted;
@@ -126,8 +142,12 @@ public sealed class TodoSync
                 TurnOff(now);
                 return;
             }
+            if (_api == TaskBackend.On && !asked && MissesRows(list.Todos ?? [], now))
+            {
+                _extrasFullWanted = true; // a task the map doesn't know: the delta walk missed it, read everything
+            }
             if (_api == TaskBackend.On && !ApiResting(now)
-                && (sent || (!asked && (woken || _filesWanted || _owed.Count > 0 || now - _extrasAt >= ExtrasEvery))))
+                && (sent || (!asked && (woken || _filesWanted || _extrasFullWanted || _owed.Count > 0 || now - _extrasAt >= ExtrasEvery))))
             {
                 _filesWanted = false;
                 await TryRefreshExtrasAsync(deviceToken, now, ct);
@@ -185,7 +205,8 @@ public sealed class TodoSync
     /// </summary>
     private async Task RefreshExtrasAsync(string deviceToken, DateTimeOffset now, CancellationToken ct)
     {
-        var since = _api == TaskBackend.On ? _extrasSince : null;
+        var full = _api != TaskBackend.On || _extrasFullWanted || now - _extrasFullAt >= FullEvery;
+        var since = full ? null : _extrasSince;
         var answer = await _backend.GetTaskListAsync(deviceToken, "personal", since, ct);
         if (answer is { SinceTooOld: true })
         {
@@ -208,6 +229,11 @@ public sealed class TodoSync
         }
         _api = TaskBackend.On;
         _extrasAt = now;
+        if (since is null)
+        {
+            _extrasFullAt = now;
+            _extrasFullWanted = false;
+        }
         _extras = MergeExtras(since is null ? null : _extras, answer.Rows);
         _extrasSince = answer.ServerTime;
     }
@@ -253,6 +279,13 @@ public sealed class TodoSync
         return map;
     }
 
+    /// <summary>
+    /// The legacy list holds a live task the task API's map has no row for, and the last full read is older than
+    /// <see cref="MissingRecheck"/>. (Deleted legacy rows don't count: the task API drops them too.)
+    /// </summary>
+    private bool MissesRows(IReadOnlyList<DeviceTodo> todos, DateTimeOffset now) =>
+        now - _extrasFullAt >= MissingRecheck && todos.Any(t => !t.Deleted && t.ClientId.Length > 0 && !_extras.ContainsKey(t.ClientId));
+
     /// <summary>The legacy list with the v1.7 parts filled in (a due time only for the same day).</summary>
     private DeviceTodo[] Enrich(IReadOnlyList<DeviceTodo> todos) =>
         [.. todos.Select(d => _api == TaskBackend.On && _extras.TryGetValue(d.ClientId, out var x)
@@ -272,6 +305,8 @@ public sealed class TodoSync
         _apiRestUntil = DateTimeOffset.MinValue;
         _extrasAt = DateTimeOffset.MinValue;
         _extrasSince = null;
+        _extrasFullAt = DateTimeOffset.MinValue;
+        _extrasFullWanted = false;
         _extras = new Dictionary<string, OwnTaskExtras>(StringComparer.Ordinal);
         _owed.Clear();
         _ownStamps.Clear();

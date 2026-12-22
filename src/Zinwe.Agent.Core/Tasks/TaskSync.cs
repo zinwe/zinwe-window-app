@@ -45,6 +45,8 @@ public sealed class TaskSync
     private DateTimeOffset _filesRestUntil = DateTimeOffset.MinValue;
     private string _filesListPrint = "";
     private volatile bool _filesWanted;
+    // L74(3) review fix: when the files were last read in full (a delta walk alone never heals a missed row).
+    private DateTimeOffset _filesFullAt = DateTimeOffset.MinValue;
 
     /// <summary>With nothing new, a task's files are read again this often (a file added from the web or a phone).</summary>
     public static readonly TimeSpan FilesEvery = TimeSpan.FromMinutes(5);
@@ -120,10 +122,14 @@ public sealed class TaskSync
     private async Task<DeviceTask[]> WithFilesAsync(string deviceToken, DeviceTask[] tasks, DateTimeOffset now, CancellationToken ct)
     {
         var print = string.Join(",", tasks.Select(t => t.Id + "@" + t.UpdatedAt?.ToUnixTimeMilliseconds()));
+        // A task the files map has never heard of (a row the delta walk missed, e.g. read while the plan had tasks off):
+        // read everything again, at most every TodoSync.MissingRecheck; and in full every TodoSync.FullEvery anyway.
+        var full = _filesApi != TaskBackend.On || now - _filesFullAt >= TodoSync.FullEvery
+            || (now - _filesFullAt >= TodoSync.MissingRecheck && tasks.Any(t => !_files.ContainsKey(t.Id)));
         var due = _filesApi switch
         {
             TaskBackend.Off => now - _filesAt >= TodoSync.ApiRecheck,
-            TaskBackend.On => _filesWanted || print != _filesListPrint || now - _filesAt >= FilesEvery,
+            TaskBackend.On => full || _filesWanted || print != _filesListPrint || now - _filesAt >= FilesEvery,
             _ => true,
         };
         if (due && now >= _filesRestUntil && tasks.Length > 0)
@@ -131,7 +137,7 @@ public sealed class TaskSync
             try
             {
                 _filesWanted = false;
-                var since = _filesApi == TaskBackend.On ? _filesSince : null;
+                var since = full ? null : _filesSince;
                 var answer = await _backend.GetTaskListAsync(deviceToken, "assigned", since, ct);
                 if (answer is { SinceTooOld: true })
                 {
@@ -151,6 +157,10 @@ public sealed class TaskSync
                     _filesApi = TaskBackend.On;
                     _files = MergeFiles(since is null ? null : _files, answer.Rows);
                     _filesSince = answer.ServerTime;
+                    if (since is null)
+                    {
+                        _filesFullAt = now;
+                    }
                 }
             }
             catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException && !ct.IsCancellationRequested)
@@ -192,6 +202,7 @@ public sealed class TaskSync
         _filesApi = TaskBackend.Unknown;
         _filesSince = null;
         _filesAt = DateTimeOffset.MinValue;
+        _filesFullAt = DateTimeOffset.MinValue;
         _filesListPrint = "";
         Publish(TaskBackend.Unknown, [], null);
         DeleteCache();
