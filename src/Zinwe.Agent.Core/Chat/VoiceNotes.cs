@@ -37,6 +37,20 @@ public static class VoiceNotes
     /// <summary>Held: slide this far left from where the mouse went down and letting go cancels (as the web's phone board).</summary>
     public const double CancelSlidePx = 96;
 
+    /// <summary>
+    /// The biggest file played as a voice note (or fetched for playing): 2 minutes is about 0.5 MB at our 32 kbit/s and
+    /// about 2 MB from a browser at 128 kbit/s, so 8 MB leaves room for any real recorder. Anything bigger is a plain file
+    /// card with Download: the sender's <c>duration_s</c> is only their word, and decoding a huge "note" would take the
+    /// tray's memory (review win-n4n6 findings 5 and 10).
+    /// </summary>
+    public const long MaxPlayBytes = 8L * 1024 * 1024;
+
+    /// <summary>A stream whose packets say more than this is not decoded at all; decoding stops at <see cref="MaxDecodeSeconds"/>.</summary>
+    public const double MaxStreamSeconds = 130;
+
+    /// <summary>The decoder never makes more sound than this (a little over the 2-minute cap, for the encoder's padding).</summary>
+    public const double MaxDecodeSeconds = 125;
+
     /// <summary>What the recorder writes and registers (C46).</summary>
     public const string FileName = "Voice note.webm";
     public const string Mime = "audio/webm";
@@ -61,6 +75,23 @@ public static class VoiceNotes
     public const string NoDeviceText = "No microphone was found. Plug one in, then try again.";
     public const string MicBusyText = "Your microphone is in use by another app. Close it, then try again.";
     public const string CantPlayText = "This voice note can’t play here. Download it instead.";
+    public const string DownloadText = "Download";
+
+    /// <summary>The member's own note, sent from this PC, whose recording is no longer here (nothing else holds it).</summary>
+    public const string GoneHereText = "This voice note is no longer on this PC.";
+    public const string ShowInFolderText = "Show in folder";
+    public const string UnavailableText = "Voice notes can’t be recorded on this PC. You can still send files.";
+    public const string SilentMicText = "Zinwe hears nothing from your microphone. Check it isn’t muted, and that microphone access for desktop apps is on in Windows Settings › Privacy › Microphone.";
+
+    /// <summary>One of the member's own notes, recorded on another of their PCs that is off now.</summary>
+    public const string PlaysWhenOwnText = "Plays when your other PC is on";
+
+    /// <summary>The bubble's name for Narrator (WinChat board aria): "Voice note from Priya, 0:14" / "Voice note from you, 0:14".</summary>
+    public static string BubbleName(string? who, double? seconds) =>
+        $"Voice note from {(string.IsNullOrWhiteSpace(who) ? "someone" : who.Trim())}, {Clock(seconds ?? 0)}";
+
+    public const string PlayName = "Play the voice note";
+    public const string PauseName = "Pause the voice note";
     public const string OwnKeptText = "Kept on your PC. It plays for others while your PC is on.";
     public const string CancelText = "Cancel";
     public const string SendText = "Send";
@@ -82,7 +113,7 @@ public static class VoiceNotes
     /// <summary>A file the player shows: audio, with a length, and a voice note's file name (C46). Anything else stays a file card.</summary>
     public static bool IsVoiceNote(ChatFile? f) =>
         f is not null && string.Equals(f.Kind, ChatFile.AudioKind, StringComparison.OrdinalIgnoreCase) && f.DurationS is > 0
-        && Extensions.Contains(ChatFiles.Extension(f.Name));
+        && f.Size is >= 0 and <= MaxPlayBytes && Extensions.Contains(ChatFiles.Extension(f.Name));
 
     /// <summary>m:ss of a number of seconds (whole seconds, rounded down; never negative).</summary>
     public static string Clock(double seconds)

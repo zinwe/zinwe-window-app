@@ -180,8 +180,10 @@ public static class WebmOpus
         {
             return null;
         }
+        // A CodecDelay from a broken or crafted file can be anything (ReadUInt of 8 bytes may even come back negative as a
+        // long): the pre-skip stays inside what an OpusHead can say (16 bits), so the multiply never overflows either.
         var preSkip = opus.CodecDelayNs >= 0
-            ? (int)(opus.CodecDelayNs * OpusStream.SampleRate / 1_000_000_000L)
+            ? (int)Math.Min(ushort.MaxValue, Math.Min(opus.CodecDelayNs, 10_000_000_000L) * OpusStream.SampleRate / 1_000_000_000L)
             : head?.PreSkip ?? OpusStream.DefaultPreSkip;
         var number = opus.Number == 0 ? 1 : opus.Number;
         return new OpusStream(channels, preSkip, [.. blocks.Where(b => b.Track == number).Select(b => b.Packet)]);

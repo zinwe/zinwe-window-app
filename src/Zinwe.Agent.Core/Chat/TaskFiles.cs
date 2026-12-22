@@ -68,6 +68,12 @@ public static class TaskFiles
     public const string AttachPhotos = "Photos";
     public const string RemoveText = "Remove";
 
+    /// <summary>The backend refused taking a file off a task (it is still on it): the row's line, with Retry and ✕.</summary>
+    public const string NotRemovedText = "Couldn’t remove it from the task. It is still on the task.";
+
+    /// <summary>✕ on a refused take-off: stop trying, the file stays on the task.</summary>
+    public const string KeepOnTaskText = "Keep on the task:";
+
     /// <summary>The picker's filter for the task attach menu: Document (documents, or all files) or Photos (no videos, L38).</summary>
     public static string PickerFilter(bool photos) => photos
         ? "Photos|" + string.Join(";", ChatFiles.PhotoExtensions.Select(e => "*." + e))

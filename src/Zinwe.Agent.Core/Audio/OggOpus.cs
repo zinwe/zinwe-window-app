@@ -45,8 +45,10 @@ public static class OggOpus
             {
                 break;
             }
-            if ((type & 0x02) != 0 && serial is null)
+            if ((type & 0x02) != 0 && serial is null && segments > 0)
             {
+                // (segments > 0: an empty BOS page has no first packet to peek at; reading data[tableAt] would run past
+                // the end of the data, or into the next page's header.)
                 // Beginning of a stream: the first one whose first packet is OpusHead is ours.
                 var first = data[tableAt] < 255 ? data.Slice(bodyAt, data[tableAt]) : default;
                 if (OpusStream.ReadHead(first) is { } h)
