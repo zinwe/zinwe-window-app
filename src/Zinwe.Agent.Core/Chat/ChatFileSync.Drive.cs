@@ -125,6 +125,14 @@ public sealed partial class ChatFileSync
         {
             try
             {
+                if (e.DriveFileId is { } made && (e.Cancelled || e.FailReason == DriveKeptReason))
+                {
+                    // Google had every byte before Cancel / Keep: "failed" would leave them in the company's Drive with
+                    // nothing pointing at them (the reconcile job looks only at uploads still running). Done tells the
+                    // server where they are; a Cancel also stops the line (StopAsked), so nobody opens it.
+                    await FinishMadeAsync(deviceToken, e, made, ct);
+                    continue;
+                }
                 var reason = e.Cancelled || e.FailReason == DriveKeptReason ? "cancelled" : e.FailReason ?? "other";
                 await _backend.DriveFailedAsync(deviceToken, e.Id, reason, ct);
                 if (e.Cancelled)
@@ -138,7 +146,7 @@ public sealed partial class ChatFileSync
             }
             catch (Exception x) when (IsDeferred(x, ct))
             {
-                _logger.LogDebug("Telling the server a Drive upload stopped deferred: {Error}", x.Message);
+                _logger.LogDebug("Telling the server a Drive upload stopped deferred: {Error}", Describe(x));
                 return;
             }
             catch (DeviceRejectedException)
@@ -166,16 +174,17 @@ public sealed partial class ChatFileSync
         {
             await UploadOneAsync(deviceToken, next, cts.Token);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested && !ct.IsCancellationRequested)
         {
-            // cancelled from the tray: the failure (cancelled) goes on the next round
+            // Cancel or Keep from the tray (only they cancel this round's own source): told on the next round. A timeout
+            // (BackendClient's 30 s, a TaskCanceledException with neither token cancelled) is not this: it backs off below.
         }
         catch (Exception x) when (IsDeferred(x, ct) || x is IOException or UnauthorizedAccessException)
         {
             // A cut mid-chunk: Google may have kept part of it, so it is asked where it is before going on.
             DriveUploads.Update(next.Id, e => e with { OffsetKnown = false });
             DriveBackOff(next.Id);
-            _logger.LogDebug("A Drive upload waits: {Error}", x.Message);
+            _logger.LogDebug("A Drive upload waits: {Error}", Describe(x));
         }
         catch (DeviceRejectedException)
         {
@@ -183,6 +192,11 @@ public sealed partial class ChatFileSync
         }
         finally
         {
+            if (ct.IsCancellationRequested)
+            {
+                // The service stops mid-chunk: Google may have kept more than the last confirmed offset.
+                DriveUploads.Update(next.Id, e => e with { OffsetKnown = false });
+            }
             lock (_lock)
             {
                 _uploading = null;
@@ -268,6 +282,15 @@ public sealed partial class ChatFileSync
                     await FollowAsync(token, e, put, ct);
                     return;
                 }
+                if (put.Next <= offset)
+                {
+                    // A 308 that kept nothing of this chunk (or has no Range): not again at once, in a tight loop. It waits
+                    // like a cut and asks Google where it is next time.
+                    DriveUploads.Update(e.Id, x => x with { OffsetKnown = false });
+                    DriveBackOff(e.Id);
+                    _logger.LogDebug("Google kept none of a Drive chunk: the upload waits");
+                    return;
+                }
                 offset = Math.Clamp(put.Next, 0, e.Size);
                 DriveUploads.Update(e.Id, x => x with { Offset = offset, OffsetKnown = true, Failures = 0, RetryAt = null });
                 lock (_lock)
@@ -325,6 +348,24 @@ public sealed partial class ChatFileSync
         }
     }
 
+    /// <summary>
+    /// A cancelled or kept upload Google had already finished: done goes to the server (it now knows the Drive file, so the
+    /// owner can trash it from Storage); a cancelled one's line is stopped by the usual stop. A refused done (the server
+    /// trashed that Drive file) is told as failed on the next round.
+    /// </summary>
+    private async Task FinishMadeAsync(string token, DriveUploadEntry e, string driveFileId, CancellationToken ct)
+    {
+        var answer = await _backend.DriveDoneAsync(token, e.Id, driveFileId, ct);
+        if (answer.Outcome is DriveCallOutcome.Done or DriveCallOutcome.AlreadyOnDrive or DriveCallOutcome.Gone or DriveCallOutcome.NotConnected)
+        {
+            DriveUploads.Remove(e.Id);
+            _logger.LogInformation("A Drive upload stopped after Google had it: the server was told where it is");
+            TaskFilesChanged?.Invoke();
+            return;
+        }
+        DriveUploads.Update(e.Id, x => x with { DriveFileId = null });
+    }
+
     private void DriveFailed(string id, string reason)
     {
         _logger.LogWarning("A Drive upload didn't finish ({Reason})", reason);
@@ -352,6 +393,11 @@ public sealed partial class ChatFileSync
         }
         switch (ask.Action)
         {
+            case FileAsk.DriveCancel when e.Waiting && e.Move:
+                // A move the owner asked for (the file was shared long ago): Cancel must not stop sharing it. It acts as
+                // Keep on this PC: the server hears "cancelled" for the move, the file stays shared from this PC.
+                AskDriveLocked(ask with { Action = FileAsk.DriveKeep });
+                break;
             case FileAsk.DriveCancel when e.Waiting:
                 // "Upload cancelled. This file wasn't sent.": the upload stops and the file isn't shared any more.
                 DriveUploads.Update(id, x => x with { Cancelled = true, FailedSent = false });
@@ -370,7 +416,8 @@ public sealed partial class ChatFileSync
                 }
                 break;
             case FileAsk.DriveRetry when e.Failed && e.FailReason != DriveKeptReason:
-                DriveUploads.Update(id, x => x with { Failed = false, FailedSent = false, FailReason = null, Failures = 0, RetryAt = null });
+                // Google is asked where it is first: a bad range (a 400) would only come back on the same offset.
+                DriveUploads.Update(id, x => x with { Failed = false, FailedSent = false, FailReason = null, Failures = 0, RetryAt = null, OffsetKnown = false });
                 break;
             case FileAsk.DriveKeep when e.Failed && e.FailedSent:
                 DriveUploads.Remove(id); // it stays on this PC, as the server already knows
@@ -459,10 +506,10 @@ public sealed partial class ChatFileSync
 
     private void AskSearchLocked(FileAsk ask)
     {
-        var q = (ask.Name ?? "").Trim();
+        var q = DriveFiles.SearchQuery(ask.Name);
         var kind = ask.Folder ?? "";
-        _searchAsk = ask with { Name = q.Length > 100 ? q[..100] : q, Folder = kind };
-        _search = new DriveSearchReply(_searchAsk.Name!, kind, _search is { } old && old.Query == q && old.Kind == kind ? old.Results : null);
+        _searchAsk = ask with { Name = q, Folder = kind };
+        _search = new DriveSearchReply(q, kind, _search is { } old && old.Query == q && old.Kind == kind ? old.Results : null);
     }
 
     /// <summary>Runs the search the tray asked for last (an older one is dropped).</summary>
@@ -486,7 +533,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (IsDeferred(e, ct) || e is DeviceRejectedException)
         {
-            _logger.LogDebug("The Drive search didn't run: {Error}", e.Message);
+            _logger.LogDebug("The Drive search didn't run: {Error}", Describe(e));
             rows = null;
             failed = true;
         }

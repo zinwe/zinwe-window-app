@@ -209,8 +209,11 @@ public sealed class DriveUploadStore
         {
             if (_path is not null && File.Exists(_path))
             {
+                // Read back after a start (a restart, a power cut, a stop mid-chunk): no offset is trusted until Google
+                // answers the `bytes */size` query (v18 §3.6), as it may hold more than this file last wrote down.
                 _entries = JsonSerializer.Deserialize<List<DriveUploadEntry>>(File.ReadAllText(_path), Json)?
-                    .Where(e => e is not null && ChatFiles.IsValidId(e.Id) && e.Size > 0).Take(MaxEntries).ToList() ?? [];
+                    .Where(e => e is not null && ChatFiles.IsValidId(e.Id) && e.Size > 0).Take(MaxEntries)
+                    .Select(e => e with { OffsetKnown = false }).ToList() ?? [];
             }
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException)

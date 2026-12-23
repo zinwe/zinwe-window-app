@@ -237,14 +237,14 @@ internal static class TaskPanel
                 {
                     if (m.Item(key) is { } now)
                     {
-                        m.AttachToTask(now, files);
+                        TaskFilesView.AttachAsking(card, m, now, [.. files]); // v1.8: the ask sheet first under "Ask each time"
                     }
                 });
             DropPaste.WirePaste(card, () => m.Item(key) is { } now && m.CanAddTaskFiles(now), () => m.PastedFolder, files =>
             {
                 if (m.Item(key) is { } now)
                 {
-                    m.AttachToTask(now, files);
+                    TaskFilesView.AttachAsking(card, m, now, [.. files]); // v1.8: the ask sheet first under "Ask each time"
                 }
             }, m.SayPaste);
         }

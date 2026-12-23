@@ -260,7 +260,7 @@ public sealed class V18DriveTests : IDisposable
             Assert.True(model.SendFiles("conv:3", ""));
             Assert.Null(model.DriveAsking);
             Pump(model.LastFileQueued);
-            Assert.Null(Assert.Single(new MessageOutbox(Widget).PendingFiles()).StoreChoice);
+            Assert.Single(new MessageOutbox(Widget).PendingFiles(), i => i.StoreChoice is null && i.FileName == "a.pdf"); // a drive rule: no choice sent
 
             // A private chat: always this PC (the server's DR7), so never the sheet.
             Assert.True(model.IsPrivateChat("conv:4"));
@@ -377,7 +377,7 @@ public sealed class V18DriveTests : IDisposable
 
             model.SearchDrive("zzz", "");
             Pump(model.LastDriveSearch);
-            Assert.Equal((DriveFiles.PickerNoMatch("zzz"), (string?)null), model.DriveEmpty);
+            Assert.Equal((DriveFiles.PickerNoMatch("zzz"), (string?)DriveFiles.PickerNoMatchSub), model.DriveEmpty); // board: "Try another name, or pick All."
 
             Assert.True(model.PickDrive(rows[0]));
             var item = Assert.Single(new MessageOutbox(Widget).PendingFiles());
@@ -519,6 +519,272 @@ public sealed class V18DriveTests : IDisposable
             Assert.Equal((DriveFiles.WaitingText, DriveFiles.WaitingSub), (waiting.Title, waiting.Sub));
             // Someone else's file never shows my upload's state.
             Assert.Equal(DriveFiles.OpensWhileOn("Karan"), model.DriveLine(Doc(store: ChatFile.StorePc), false, "Karan", "conv:3")!.Title);
+        });
+    }
+
+    // ---- Review fixes (wave 15) -----------------------------------------------------------------------------------------
+
+    [Fact]
+    public void A_card_that_cant_open_says_the_drive_reason_on_the_drawn_card()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()));
+            var stopped = Laid(FileCard.Line(model, Doc(OtherId, state: ChatFile.StateStopped, stoppedBy: "owner"), "Karan", false));
+            var texts = Descendants<TextBlock>(stopped).Select(t => t.Text).ToList();
+            Assert.Contains(DriveFiles.StoppedByText("Ravi Menon"), texts);
+            Assert.DoesNotContain(ChatFiles.NotSharedText, texts);
+
+            var missing = Laid(FileCard.Line(model, Doc(OtherId, store: ChatFile.StoreDrive, drive: ChatFile.DriveMissing, state: ChatFile.StateGone),
+                "Karan", false));
+            texts = [.. Descendants<TextBlock>(missing).Select(t => t.Text)];
+            Assert.Contains(DriveFiles.NotOnDriveText, texts);
+            Assert.Equal("File Invoice-Dec.pdf. " + DriveFiles.NotOnDriveText, Name(missing));
+
+            // A file the sender stopped: the plain v1.7 words.
+            var bySender = Laid(FileCard.Line(model, Doc(OtherId, state: ChatFile.StateStopped, stoppedBy: "sender"), "Karan", false));
+            Assert.Contains(Descendants<TextBlock>(bySender), t => t.Text == ChatFiles.NotSharedText);
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(null)); // a 1.7 backend: v1.7's card
+            var card = Laid(FileCard.Line(model, Doc(OtherId, state: ChatFile.StateStopped, stoppedBy: "owner"), "Karan", false));
+            Assert.Contains(Descendants<TextBlock>(card), t => t.Text == ChatFiles.NotSharedText);
+        });
+    }
+
+    [Fact]
+    public void Without_drive_connected_the_task_and_sheet_notes_stay_v17()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(connected: false)), tasks: [Task5()]);
+            var it = model.ItemByRemote(5)!;
+            Assert.Equal(TaskFiles.Note, model.TaskFilesNote(it));
+            var section = Laid(TaskFilesView.Section(it, model));
+            Assert.DoesNotContain(Descendants<TextBlock>(section), t => t.Text == DriveFiles.TaskPanelNote("Kitecrest", false));
+            Assert.Contains(Descendants<TextBlock>(section), t => t.Text == TaskFiles.Note);
+            model.OpenNewTask();
+            var sheet = Laid(TaskFilesView.SheetList(model));
+            Assert.Contains(Descendants<TextBlock>(sheet), t => t.Text == TaskFiles.SheetNote);
+            Assert.DoesNotContain(Descendants<TextBlock>(sheet), t => t.Text == DriveFiles.AddSheetNote);
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()), tasks: [Task5()]);
+            Assert.Equal(DriveFiles.TaskPanelNote("Kitecrest", false), model.TaskFilesNote(model.ItemByRemote(5)!));
+            model.OpenNewTask();
+            Assert.Contains(Descendants<TextBlock>(Laid(TaskFilesView.SheetList(model))), t => t.Text == DriveFiles.AddSheetNote);
+            // An own task: private by its visibility, not by being own. One moved from 1.6 (owner_can_read) follows the rules.
+            model.SetForm(model.Form with { Title = "Site visit notes" });
+            Assert.True(model.SaveForm());
+            var own = model.TaskItems.Single(t => t.Own && t.Task.Title == "Site visit notes");
+            Assert.Equal(DriveFiles.TaskPanelNote("Kitecrest", true), model.TaskFilesNote(own));
+            var moved = own with { Local = own.Local! with { Visibility = Core.Backend.DeviceTodo.OwnerCanRead } };
+            Assert.Equal(DriveFiles.TaskPanelNote("Kitecrest", false), model.TaskFilesNote(moved));
+        });
+    }
+
+    [Fact]
+    public void Files_for_a_team_task_under_ask_each_time_wait_for_the_sheet_and_go_with_the_choice()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(mode: DriveRules.Ask)), tasks: [Task5()]);
+            var it = model.ItemByRemote(5)!;
+            Assert.False(model.AttachToTask(it, [Picked("a.pdf"), Picked("b.pdf")]));
+            Assert.Equal(new DriveAsk("taskfile:5", null, 2), model.DriveAsking);
+            Assert.Empty(model.TaskUploads(it)); // nothing is on its way yet
+            Assert.True(model.ChooseStore(OutboxReply.StoreDrive));
+            Assert.Null(model.DriveAsking);
+            Pump(model.LastFileQueued);
+            var items = new MessageOutbox(Widget).PendingFiles();
+            Assert.Equal(2, items.Count);
+            Assert.All(items, i => Assert.Equal(("taskfile:5", OutboxReply.StoreDrive), (i.ChatKey, i.StoreChoice)));
+
+            // Cancel drops the picked files; a drive rule never asks.
+            Assert.False(model.AttachToTask(it, [Picked("c.pdf")]));
+            model.CancelDriveAsk();
+            Assert.False(model.ChooseStore(OutboxReply.StorePc));
+            Assert.Equal(2, new MessageOutbox(Widget).PendingFiles().Count);
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()), tasks: [Task5()]);
+            Assert.True(model.AttachToTask(model.ItemByRemote(5)!, [Picked("a.pdf")]));
+            Assert.Null(model.DriveAsking);
+            Pump(model.LastFileQueued);
+            Assert.Single(new MessageOutbox(Widget).PendingFiles(), i => i.StoreChoice is null && i.FileName == "a.pdf"); // a drive rule: no choice sent
+        });
+    }
+
+    [Fact]
+    public void The_kept_on_pc_line_names_the_rule_decide_used_or_the_mode()
+    {
+        OnSta(model =>
+        {
+            // Any file over 1 GB = ask comes first: a 2 GB video the member chose to keep names no rule.
+            Seed(model, Files(Rules(true, DriveRules.Drive, new DriveRule([], 1024, DriveRules.Ask), new DriveRule([ChatFile.VideoKind], 100, DriveRules.Pc))));
+            var big = Doc(OtherId, "site.mp4", ChatFile.VideoKind, mine: true, store: ChatFile.StorePc) with { Size = 2048 * DriveRules.Mb };
+            Assert.Null(model.DriveLine(big, true, "Vishal", "conv:3")!.Sub);
+            var mid = big with { Size = 200 * DriveRules.Mb }; // only the video rule matches: it is named
+            Assert.Equal(DriveFiles.RuleSub("Ravi Menon", new DriveRule([ChatFile.VideoKind], 100, DriveRules.Pc)),
+                model.DriveLine(mid, true, "Vishal", "conv:3")!.Sub);
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(true, DriveRules.Pc))); // the mode keeps everything on the PC, no rule rows
+            Assert.Equal(DriveFiles.RuleSub("Ravi Menon", null),
+                model.DriveLine(Doc(mine: true, store: ChatFile.StorePc), true, "Vishal", "conv:3")!.Sub);
+        });
+    }
+
+    [Fact]
+    public void A_failed_search_says_so_with_try_again_and_a_long_search_still_matches_its_answer()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()), answer: ask => ask?.Action == FileAsk.Search
+                ? Files(Rules(), search: new DriveSearchReply(DriveFiles.SearchQuery(ask.Name), ask.Folder ?? "", null, Failed: true), version: 2)
+                : null);
+            Assert.True(model.OpenDrivePicker("conv:3", forTask: false, "invoice"));
+            Pump(model.LastDriveSearch);
+            Assert.Null(model.DriveRows);
+            Assert.True(model.DriveSearchFailed);
+            var view = Laid(new DrivePickerView(model));
+            Assert.Contains(Descendants<TextBlock>(view), t => t.Text == DriveFiles.SearchFailedText);
+            Assert.DoesNotContain(Descendants<TextBlock>(view), t => t.Text == DriveFiles.SearchingText);
+            var asked = _asked.Count;
+            model.RetryDriveSearch();
+            Pump(model.LastDriveSearch);
+            Assert.Equal(asked + 1, _asked.Count);
+            Assert.Equal("invoice", _asked[^1]!.Name);
+            view.Detach();
+        });
+        OnSta(model =>
+        {
+            var row = new DriveSearchResult(Doc());
+            Seed(model, Files(Rules()), answer: ask => ask?.Action == FileAsk.Search
+                ? Files(Rules(), search: new DriveSearchReply(DriveFiles.SearchQuery(ask.Name), ask.Folder ?? "", [row]), version: 2) : null);
+            Assert.True(model.OpenDrivePicker("conv:3", forTask: false, new string('q', 150)));
+            Pump(model.LastDriveSearch);
+            Assert.Single(model.DriveRows!); // the service cut it to 100: the tray compares the same way
+            Assert.False(model.DriveSearchFailed);
+        });
+    }
+
+    [Fact]
+    public void A_task_row_shows_my_upload_with_its_bar_and_a_drive_file_with_the_drive_mark()
+    {
+        var uploading = Doc(mine: true, store: ChatFile.StoreDrive, drive: ChatFile.DriveUploading);
+        var onDrive = Doc(OtherId, store: ChatFile.StoreDrive, drive: ChatFile.DriveReady, opens: ChatFile.OpensAnywhere);
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(), uploads: [new DriveUploadState(FileId, DriveUploadState.Uploading, 64, 100)]),
+                tasks: [Task5() with { Attachments = [uploading, onDrive] }]);
+            var it = model.ItemByRemote(5)!;
+            Assert.Equal(DriveFiles.UploadingText(64), model.DriveTaskMeta(uploading));
+            var row = Laid(TaskFilesView.Row(it, model, uploading));
+            Assert.Contains(Descendants<TextBlock>(row), t => t.Text == DriveFiles.UploadingText(64));
+            Assert.Contains(Descendants<ProgressGrid>(row), g => g.Value == 64);
+            var buttons = Descendants<Button>(row).Select(Name).ToList();
+            Assert.Contains(DriveFiles.CancelName("Invoice-Dec.pdf"), buttons);
+            Assert.DoesNotContain(buttons, b => b.StartsWith("Open ", StringComparison.Ordinal)); // it can't open while it uploads
+
+            var drive = Laid(TaskFilesView.Row(it, model, onDrive));
+            Assert.Contains(Descendants<Viewbox>(drive), v => Name(v) == DriveFiles.OnDriveBadge);
+            Assert.Contains(Descendants<TextBlock>(drive), t => t.Text == "245 KB · " + DriveFiles.OpensAnywhereText);
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(), uploads: [new DriveUploadState(FileId, DriveUploadState.Failed, 10, 100)]),
+                tasks: [Task5() with { Attachments = [uploading] }]);
+            var row = Laid(TaskFilesView.Row(model.ItemByRemote(5)!, model, uploading));
+            Assert.Contains(Descendants<Button>(row), b => Name(b).StartsWith(DriveFiles.TryAgainText, StringComparison.Ordinal));
+            // My own PC file keeps the v1.7 words; someone else's says whose PC it needs.
+            Assert.Null(model.DriveTaskMeta(Doc(mine: true, store: ChatFile.StorePc) with { Id = OtherId }));
+        });
+    }
+
+    [Fact]
+    public void The_task_menu_shows_from_drive_turned_off_with_why_when_drive_isnt_connected()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(connected: false)), tasks: [Task5()]);
+            var off = TaskFilesView.DriveEntry(model, "taskfile:5")!;
+            Assert.Equal((DriveFiles.FromDrive, DriveFiles.DriveOffSub("Kitecrest"), false), (off.Label, off.Sub, off.Enabled));
+            Assert.Null(TaskFilesView.DriveEntry(model, null));
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()), tasks: [Task5()]);
+            Assert.Equal((DriveFiles.FromDriveSub, true), (TaskFilesView.DriveEntry(model, "taskfile:5")!.Sub, TaskFilesView.DriveEntry(model, "taskfile:5")!.Enabled));
+        });
+        OnSta(model =>
+        {
+            Seed(model, Files(null), tasks: [Task5()]);
+            Assert.Null(TaskFilesView.DriveEntry(model, "taskfile:5")); // v1.7: no Drive item
+        });
+    }
+
+    [Fact]
+    public void From_drive_respects_the_20_files_of_a_task_and_of_the_add_sheet()
+    {
+        var twenty = Enumerable.Range(0, 20).Select(i => Doc(Guid.NewGuid().ToString(), $"f{i}.pdf")).ToList();
+        var row = new DriveSearchResult(Doc());
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules()), tasks: [Task5() with { Attachments = twenty }]);
+            Assert.True(model.OpenDrivePicker("taskfile:5", forTask: true));
+            Assert.False(model.PickDrive(row));
+            Assert.Equal(TaskFiles.TooManyText, model.Snack?.Text);
+            Assert.Empty(new MessageOutbox(Widget).PendingFiles());
+
+            model.OpenNewTask();
+            model.SetForm(model.Form with { DriveRefs = [.. twenty.Select(f => new DriveSearchResult(f))] });
+            Assert.True(model.OpenDrivePicker(TrayModel.SheetTarget, forTask: true));
+            Assert.False(model.PickDrive(row));
+            Assert.Equal(20, model.Form.DriveList.Count);
+            Assert.False(model.AddSheetFiles([Picked("one-more.pdf")])); // PC files count the Drive ones too
+        });
+    }
+
+    [Fact]
+    public void The_ask_choices_and_chips_read_as_radio_buttons_and_the_bar_as_a_progress_bar()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Files(Rules(mode: DriveRules.Ask)), answer: ask => ask?.Action == FileAsk.Search
+                ? Files(Rules(), search: new DriveSearchReply("", "", []), version: 2) : null);
+            model.Attach("conv:3", [Picked("a.pdf")]);
+            Pump(model.LastAttachDescribed);
+            model.SendFiles("conv:3", "");
+            var sheet = Laid(DriveViews.AskSheet(model));
+            var choices = Descendants<ChoiceButton>(sheet).ToList();
+            Assert.Equal(2, choices.Count);
+            var peers = choices.Select(c => System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(c)).ToList();
+            Assert.All(peers, p => Assert.Equal(System.Windows.Automation.Peers.AutomationControlType.RadioButton, p.GetAutomationControlType()));
+            var picked = peers.Select(p => ((System.Windows.Automation.Provider.ISelectionItemProvider)p.GetPattern(
+                System.Windows.Automation.Peers.PatternInterface.SelectionItem)).IsSelected).ToList();
+            Assert.Equal([true, false], picked); // Send to Google Drive is picked first
+
+            var bar = DriveViews.Bar(42, DriveFiles.UploadingName("a.pdf", 42));
+            var barPeer = System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(bar);
+            Assert.Equal(System.Windows.Automation.Peers.AutomationControlType.ProgressBar, barPeer.GetAutomationControlType());
+            var range = (System.Windows.Automation.Provider.IRangeValueProvider)barPeer.GetPattern(System.Windows.Automation.Peers.PatternInterface.RangeValue);
+            Assert.Equal((42d, true), (range.Value, range.IsReadOnly));
+            Assert.Equal(DriveFiles.UploadingName("a.pdf", 42), barPeer.GetName()); // the % stays in the name too
+
+            model.CancelDriveAsk();
+            model.OpenDrivePicker("conv:3", forTask: false);
+            Pump(model.LastDriveSearch);
+            var picker = Laid(new DrivePickerView(model));
+            var chips = Descendants<ChoiceButton>(picker).ToList();
+            Assert.Equal(DriveFiles.Chips(false).Count, chips.Count);
+            Assert.True(chips[0].Chosen); // All
+            Assert.All(chips.Skip(1), c => Assert.False(c.Chosen));
+            picker.Detach();
         });
     }
 

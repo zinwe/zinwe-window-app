@@ -97,8 +97,11 @@ internal static class FileCard
         }
         if (!f.AvailableAt(m.Now) || state is { State: Core.Chat.FileState.Gone })
         {
-            stack.Children.Add(NotShared(f.Name));
-            AutomationProperties.SetName(stack, $"File {f.Name}. {ChatFiles.NotSharedText}");
+            // v1.8 (board WinChat chatDriveOff, §3.7.4): a Drive reason replaces the plain words: "Stopped by Ravi.", "This
+            // file isn't in Google Drive any more." (missing reads as "gone"), my own "Upload cancelled…".
+            var why = m.DriveGoneText(f) ?? ChatFiles.NotSharedText;
+            stack.Children.Add(NotShared(f.Name, why));
+            AutomationProperties.SetName(stack, $"File {f.Name}. {why}");
             return stack;
         }
         var own = mine && !f.IsLegacy;
@@ -228,12 +231,12 @@ internal static class FileCard
         return x;
     }
 
-    /// <summary>The grey card of a file that isn't shared any more (stopped, gone or old).</summary>
-    public static FrameworkElement NotShared(string name)
+    /// <summary>The grey card of a file that isn't shared any more (stopped, gone or old), with why (the v1.7 words by default).</summary>
+    public static FrameworkElement NotShared(string name, string? reason = null)
     {
         var stack = new StackPanel();
         stack.Children.Add(Head(name, 0, false, muted: true));
-        var why = Ui.Text(ChatFiles.NotSharedText, 12, fg: "Z.Muted", wrap: true);
+        var why = Ui.Text(reason ?? ChatFiles.NotSharedText, 12, fg: "Z.Muted", wrap: true);
         why.Margin = new Thickness(0, 8, 0, 0);
         stack.Children.Add(why);
         return new Border { Child = stack, CornerRadius = new CornerRadius(10), Padding = new Thickness(10, 8, 10, 8) }.Res(Border.BackgroundProperty, "Z.Fill");

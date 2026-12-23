@@ -361,8 +361,15 @@ public sealed class ChatFileTransfer
     }
     // ---- Google Drive (v1.8, v18 §3.6): the resumable upload, straight from this PC to Google ------------------------
 
-    /// <summary>One PUT of a chunk (or a status query) gives up after this long.</summary>
+    /// <summary>A status query (or the fixed part of a chunk's deadline) gives up after this long.</summary>
     public static readonly TimeSpan DrivePutDeadline = TimeSpan.FromMinutes(5);
+
+    /// <summary>The slowest line a chunk is given time for: 16 KiB/s (128 kbps), so 8 MiB gets 5 + 8.5 min, 64 MiB about 73 min.</summary>
+    public const long DriveSlowestBytesPerSecond = 16 * 1024;
+
+    /// <summary>How long one PUT of <paramref name="length"/> bytes may take: the fixed part plus the bytes at the slowest line.</summary>
+    public static TimeSpan DriveDeadlineFor(long length) =>
+        DrivePutDeadline + TimeSpan.FromSeconds(Math.Max(0, length) / (double)DriveSlowestBytesPerSecond);
 
     /// <summary>
     /// <c>PUT &lt;session&gt;</c> with <c>Content-Range: bytes */size</c>: where Google is with this upload. 308 + <c>Range:
@@ -373,7 +380,7 @@ public sealed class ChatFileTransfer
     {
         using var content = new ByteArrayContent([]);
         content.Headers.ContentRange = new ContentRangeHeaderValue(size);
-        return await DrivePutAsync(session, content, ct);
+        return await DrivePutAsync(session, content, DrivePutDeadline, ct);
     }
 
     /// <summary>
@@ -385,17 +392,17 @@ public sealed class ChatFileTransfer
         using var content = new ReadOnlyMemoryContent(data);
         content.Headers.ContentLength = data.Length;
         content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + data.Length - 1, size);
-        return await DrivePutAsync(session, content, ct);
+        return await DrivePutAsync(session, content, DriveDeadlineFor(data.Length), ct);
     }
 
-    private async Task<DrivePutResult> DrivePutAsync(Uri session, HttpContent content, CancellationToken ct)
+    private async Task<DrivePutResult> DrivePutAsync(Uri session, HttpContent content, TimeSpan limit, CancellationToken ct)
     {
         if (DriveSession.SessionUri(session.OriginalString) is null)
         {
             return new DrivePutResult(DrivePutStatus.Failed, Reason: "other");
         }
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        deadline.CancelAfter(DrivePutDeadline);
+        deadline.CancelAfter(limit);
         using var message = new HttpRequestMessage(HttpMethod.Put, session) { Content = content };
         HttpResponseMessage response;
         try

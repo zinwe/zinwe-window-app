@@ -91,16 +91,40 @@ public sealed partial class TrayModel
             return false;
         }
         DriveAsking = null;
-        var sent = SendFiles(ask.Key, ask.Caption, choice);
+        var task = _askTask;
+        _askTask = null;
+        // Files for a team task (picked, dropped or pasted) wait here; a chat's wait in its send tray.
+        var sent = task is { } t && t.Key == ask.Key ? AttachToTask(t.Item, t.Paths, choice) : SendFiles(ask.Key, ask.Caption, choice);
         Raise();
         return sent;
     }
 
-    /// <summary>Cancel on the ask sheet: nothing is sent; the files stay in the send tray.</summary>
+    /// <summary>Cancel on the ask sheet: nothing is sent; the files stay in the send tray (a task's picked files are dropped).</summary>
     public void CancelDriveAsk()
     {
         DriveAsking = null;
+        _askTask = null;
         Raise();
+    }
+
+    // The files for a team task while the ask sheet is open for them ("Ask each time"; v18 §3.5: clients ask before register).
+    private (string Key, TaskItem Item, IReadOnlyList<string> Paths)? _askTask;
+
+    /// <summary>
+    /// Files for team task <paramref name="key"/> that need the member's choice: the ask sheet opens and they wait for it.
+    /// True when it opened (the caller shows it). An own task never asks: its files stay on this PC (DR7, new tasks are
+    /// private) or the server decides.
+    /// </summary>
+    private bool AskForTask(string key, TaskItem it, IReadOnlyList<(string Path, long Size)> ok)
+    {
+        if (DriveRules is null || it.Own || TaskFiles.Parse(key) is not { TaskId: not null }
+            || !ok.Any(p => DriveDecision(key, ChatFiles.KindOf(p.Path), p.Size) == DriveRules.Ask))
+        {
+            return false;
+        }
+        _askTask = (key, it, [.. ok.Select(p => p.Path)]);
+        AskWhere(key, null, ok.Count);
+        return true;
     }
 
     // ---- From Drive (the picker) ----------------------------------------------------------------------------------
@@ -148,7 +172,7 @@ public sealed partial class TrayModel
     {
         get
         {
-            if (DrivePicker is not { } p || _files?.Search is not { } s || s.Query != p.Query || s.Kind != p.Kind || s.Results is not { } rows)
+            if (DriveSearchFor() is not { Results: { } rows } || DrivePicker is not { } p)
             {
                 return null;
             }
@@ -156,10 +180,26 @@ public sealed partial class TrayModel
         }
     }
 
+    /// <summary>The service's answer for what the list shows now (the words compared as the service cut them: 100 characters).</summary>
+    private DriveSearchReply? DriveSearchFor() =>
+        DrivePicker is { } p && _files?.Search is { } s && s.Query == DriveFiles.SearchQuery(p.Query) && s.Kind == p.Kind ? s : null;
+
+    /// <summary>The search for what the list shows failed (offline, a 5xx) and there is nothing older to show: say so, with Try again.</summary>
+    public bool DriveSearchFailed => DriveSearchFor() is { Failed: true, Results: null };
+
+    /// <summary>Try again on a failed search: the same words and chip.</summary>
+    public void RetryDriveSearch()
+    {
+        if (DrivePicker is { } p)
+        {
+            SearchDrive(p.Query, p.Kind);
+        }
+    }
+
     /// <summary>The list's words when it has no rows: "No Drive files yet", "No file named “q”", "No files of this kind".</summary>
     public (string Title, string? Sub)? DriveEmpty => DrivePicker is { } p && DriveRows is { Count: 0 }
-        ? p.Query.Length > 0 ? (DriveFiles.PickerNoMatch(p.Query), null)
-            : p.Kind.Length > 0 ? (DriveFiles.PickerNoKind, null)
+        ? p.Query.Length > 0 ? (DriveFiles.PickerNoMatch(p.Query), DriveFiles.PickerNoMatchSub)
+            : p.Kind.Length > 0 ? (DriveFiles.PickerNoKind, DriveFiles.PickerNoMatchSub)
             : (DriveFiles.PickerEmpty, DriveFiles.PickerEmptySub)
         : null;
 
@@ -191,10 +231,23 @@ public sealed partial class TrayModel
         {
             if (!Form.DriveList.Any(d => string.Equals(d.File.Id, row.File.Id, StringComparison.OrdinalIgnoreCase)))
             {
+                var held = Form.EditId is { } id && Item(id) is { } editing ? TaskFilesOf(editing).Count + TaskUploads(editing).Count : 0;
+                if (TaskFiles.Room(held + Form.FileList.Count, Form.DriveList.Count) <= 0)
+                {
+                    ShowSnack(TaskFiles.TooManyText, [("OK", CloseSnack)]);
+                    return false;
+                }
                 SetForm(Form with { DriveRefs = [.. Form.DriveList, row] });
             }
             Raise();
             return true;
+        }
+        if (p.ForTask && TaskItems.FirstOrDefault(i => TaskFileKey(i) == p.Target) is { } task
+            && TaskFiles.Room(TaskFilesOf(task).Count, TaskUploads(task).Count) <= 0)
+        {
+            ShowSnack(TaskFiles.TooManyText, [("OK", CloseSnack)]); // a task holds at most 20 files (L38)
+            Raise();
+            return false;
         }
         var item = DriveRefItem(p.Target, row.File, DateTimeOffset.UtcNow);
         if (_outbox.AppendChatFiles([item]) is null)
@@ -259,13 +312,9 @@ public sealed partial class TrayModel
         {
             return null; // v1.7: nothing new on the card
         }
-        if (string.Equals(f.State, ChatFile.StateStopped, StringComparison.OrdinalIgnoreCase) && f.StoppedBy == "owner")
+        if (DriveGoneText(f) is { } gone)
         {
-            return new DriveCardLine(DriveFiles.StoppedByText(Status?.OwnerName), null, true);
-        }
-        if (f.DriveState == ChatFile.DriveMissing)
-        {
-            return new DriveCardLine(DriveFiles.NotOnDriveText, null, true);
+            return new DriveCardLine(gone, null, true);
         }
         if (f.OnDrive && f.DriveState == ChatFile.DriveOff)
         {
@@ -282,14 +331,87 @@ public sealed partial class TrayModel
         // One of the member's own files kept on this PC: why.
         var sub = IsPrivateChat(key) ? DriveFiles.PrivateChatSub
             : f.DriveState == ChatFile.DriveFailed ? null
-            : DriveRules is { Connected: true } r && r.Rules?.FirstOrDefault(x => x.Then == DriveRules.Pc
-                && (x.Kinds.Count == 0 || x.Kinds.Contains(f.Kind)) && (x.OverMb is not { } o || f.Size > o * DriveRules.Mb)) is { } rule
-                ? DriveFiles.RuleSub(Status?.OwnerName, rule)
-                : null;
+            : DriveRules is { Connected: true } r ? RuleKeptSub(r, f)
+            : null;
         return new DriveCardLine(ChatFiles.OwnFileText, sub);
     }
 
-    /// <summary>A task file row's second line with Drive: "245 KB · Opens anywhere" or "… · Opens while Karan’s PC is on".</summary>
-    public string? DriveTaskMeta(ChatFile f) =>
-        DriveAware || f.Store is not null ? DriveFiles.TaskRowMeta(f, null) : null;
+    /// <summary>
+    /// The rule that kept an own file on the PC, as the server's <c>decide()</c> found it: the FIRST rule that matches the
+    /// file (whatever its "then"), else the mode. Its line shows only when that answer is "pc" ("Ravi’s rule: videos over
+    /// 100 MB stay on the PC.", or "… files stay on the PC." for the mode); an "ask" or "drive" answer means the member
+    /// chose, or it failed, so no rule is named.
+    /// </summary>
+    private string? RuleKeptSub(DriveRules r, ChatFile f)
+    {
+        var rule = (r.Rules ?? []).FirstOrDefault(x => (x.Kinds.Count == 0 || x.Kinds.Contains(f.Kind, StringComparer.Ordinal))
+            && (x.OverMb is not { } o || f.Size > o * DriveRules.Mb));
+        return (rule?.Then ?? r.Mode) == DriveRules.Pc ? DriveFiles.RuleSub(Status?.OwnerName, rule) : null;
+    }
+
+    /// <summary>
+    /// The words of a file that can't be opened for a Drive reason (§3.7.4, board WinChat chatDriveOff): "Stopped by Ravi."
+    /// (the admin stopped it), "This file isn’t in Google Drive any more." (missing, which old clients read as "gone"),
+    /// or my own cancelled upload's line. Null = no Drive reason (the plain "isn't shared any more" card), or no Drive here.
+    /// </summary>
+    public string? DriveGoneText(ChatFile f)
+    {
+        if (!DriveAware && f.Store is null)
+        {
+            return null;
+        }
+        if (f.Mine == true && DriveUploadOf(f.Id) is { State: DriveUploadState.Cancelled })
+        {
+            return DriveFiles.CancelledText;
+        }
+        if (string.Equals(f.State, ChatFile.StateStopped, StringComparison.OrdinalIgnoreCase) && f.StoppedBy == "owner")
+        {
+            return DriveFiles.StoppedByText(Status?.OwnerName);
+        }
+        return f.DriveState == ChatFile.DriveMissing ? DriveFiles.NotOnDriveText : null;
+    }
+
+    /// <summary>
+    /// A task file row's second line with Drive (board WinTaskDetail taskDrive): my own upload's "Uploading to Drive 64%"
+    /// (waiting: "Waiting to upload to Drive"; failed: "The upload to Drive didn’t finish."); "245 KB · Opens anywhere" for
+    /// a Drive file; "245 KB · Opens while Karan’s PC is on" for someone else's PC file while Drive is connected. Null =
+    /// the v1.7 words (the member's own PC files, and everything while Drive isn't connected).
+    /// </summary>
+    public string? DriveTaskMeta(ChatFile f)
+    {
+        if (!DriveAware && f.Store is null)
+        {
+            return null;
+        }
+        if (f.Mine == true && DriveUploadOf(f.Id) is { } up)
+        {
+            return up.State switch
+            {
+                DriveUploadState.Uploading => DriveFiles.UploadingText(up.Percent),
+                DriveUploadState.Waiting => DriveFiles.WaitingText,
+                DriveUploadState.Failed => DriveFiles.UploadFailedText,
+                _ => DriveFiles.CancelledText,
+            };
+        }
+        if (f.OpensAnywhereNow)
+        {
+            return DriveFiles.TaskRowMeta(f, null);
+        }
+        return DriveConnected && f.Mine != true ? DriveFiles.TaskRowMeta(f, null) : null;
+    }
+
+    /// <summary>
+    /// The open task's Files note (board WinTaskDetail): with Drive connected, where new files go (a private own task: its
+    /// PC files stay on the PC); else, or for an own task whose visibility isn't known yet (L74(4)), the v1.7 note.
+    /// "Private" is the task's visibility, not "own": a task moved from 1.6 (owner_can_read) follows the rules.
+    /// </summary>
+    public string TaskFilesNote(TaskItem it)
+    {
+        if (!DriveConnected || (it.Own && it.Local?.VisibilityUnknown == true))
+        {
+            return TaskFiles.Note;
+        }
+        var privateTask = it.Own && it.Local?.OwnerCanRead != true;
+        return DriveFiles.TaskPanelNote(Status?.CompanyName, privateTask);
+    }
 }

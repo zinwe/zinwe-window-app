@@ -480,12 +480,305 @@ public sealed class DriveFilesTests : IDisposable
 
     [Theory]
     [InlineData("https://www.googleapis.com/upload/drive/v3/files?upload_id=x", true)]
-    [InlineData("http://127.0.0.1:9100/upload", true)]
-    [InlineData("http://www.googleapis.com/upload", false)]
-    [InlineData("https://evil.example/upload", false)]
-    [InlineData("https://googleapis.com.evil.example/upload", false)]
-    public void Only_googles_upload_host_or_a_local_fake_takes_a_file(string url, bool ok) =>
-        Assert.Equal(ok, DriveSession.SessionUri(url) is not null);
+    [InlineData("https://WWW.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=x", true)]
+    [InlineData("http://www.googleapis.com/upload/drive/v3/files?upload_id=x", false)]
+    [InlineData("https://www.googleapis.com:8443/upload/drive/v3/files?upload_id=x", false)]
+    [InlineData("https://www.googleapis.com/drive/v3/files?upload_id=x", false)]           // not the upload path
+    [InlineData("https://storage.googleapis.com/any-bucket/upload/drive/x", false)]        // another googleapis host
+    [InlineData("https://googleapis.com/upload/drive/v3/files", false)]
+    [InlineData("https://user@www.googleapis.com/upload/drive/v3/files", false)]
+    [InlineData("https://evil.example/upload/drive/v3/files", false)]
+    [InlineData("https://www.googleapis.com.evil.example/upload/drive/v3/files", false)]
+    public void Only_googles_upload_path_takes_a_file(string url, bool ok)
+    {
+        Assert.Equal(ok, DriveSession.SessionUri(url, allowLoopback: false) is not null);
+        Assert.Equal(ok, DriveSession.SessionUri(url, allowLoopback: true) is not null);
+    }
+
+    [Fact]
+    public void A_loopback_session_is_taken_only_with_the_test_switch()
+    {
+        Assert.Null(DriveSession.SessionUri(SessionUrl, allowLoopback: false)); // a release build: any local port is refused
+        Assert.NotNull(DriveSession.SessionUri(SessionUrl, allowLoopback: true));
+        Assert.True(DriveSession.AllowLoopbackForTests); // set by TestSetup for the fake Google here, never by the service
+    }
+
+    // ---- Review fixes (wave 15) -----------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task A_backend_timeout_on_drive_session_backs_off_and_is_not_taken_for_a_tray_cancel()
+    {
+        var calls = 0;
+        Backend(withUpload: false, more: r =>
+        {
+            if (r.Path.EndsWith("/drive/session/", StringComparison.Ordinal))
+            {
+                calls++;
+                throw new TaskCanceledException("BackendClient's 30 s timeout"); // neither token is cancelled
+            }
+            return null;
+        });
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked());
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        sync.OnDriveJobs([FileId]);
+        await sync.SyncDriveAsync("tok", CancellationToken.None);
+
+        var entry = Assert.Single(sync.DriveUploads.All());
+        Assert.Equal(1, entry.Failures);
+        Assert.Equal(_now + DriveFirstRetryFor(1), entry.RetryAt); // waits 15 s, not the loop's 1 s
+        Assert.False(sync.DriveDue);
+        Assert.Equal(1, calls);
+        Assert.True(entry.Waiting); // not cancelled
+    }
+
+    private static TimeSpan DriveFirstRetryFor(int failures) => TimeSpan.FromSeconds(ChatFileSync.DriveFirstRetry.TotalSeconds * Math.Pow(2, failures - 1));
+
+    [Fact]
+    public async Task A_refused_file_ref_attach_keeps_the_original_this_pc_holds()
+    {
+        Backend(more: r => r.Path == "/api/tasks/812/attachments/"
+            ? Json(HttpStatusCode.BadRequest, """{"code": "too_many_files", "detail": "A task holds at most 20 files."}""")
+            : null);
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked()); // shared in the group: this PC holds it
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.True(sync.Store.Get(FileId)!.Active);
+
+        var item = Queue(outbox, null, key: "taskfile:812", fileRef: FileId); // the same Drive file used again on a task
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.NotNull(sync.Store.Get(FileId)); // still held: it can still be served and stopped from this PC
+        Assert.True(sync.Store.Get(FileId)!.Active);
+        var failed = Assert.Single(outbox.PendingFiles(), i => i.Id == item.Id);
+        Assert.True(failed.Refused);
+        Assert.Equal(FileId, failed.FileRef);
+    }
+
+    [Fact]
+    public async Task A_stop_mid_chunk_then_a_restart_asks_google_where_it_is_first()
+    {
+        using var stop = new CancellationTokenSource();
+        Backend(more: r =>
+        {
+            if (r.Uri.Port == 9100 && r.ContentRange is { } cr && cr.StartsWith("bytes 262144-", StringComparison.Ordinal))
+            {
+                stop.Cancel(); // the service is stopping while the second chunk goes
+                throw new OperationCanceledException(stop.Token);
+            }
+            return null;
+        });
+        var outbox = new MessageOutbox(Widget);
+        var path = Picked();
+        Queue(outbox, path);
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => sync.SyncDriveAsync("tok", stop.Token));
+        Assert.Equal(Chunk, sync.DriveUploads.All()[0].Offset);
+
+        Backend(); // started again
+        var seen = _net.Seen.Count;
+        var after = Sync(outbox);
+        Assert.False(Assert.Single(after.DriveUploads.All()).OffsetKnown); // nothing trusted from the file
+        await after.SyncDriveAsync("tok", CancellationToken.None);
+        var puts = _net.Seen.Skip(seen).Where(s => s.Uri.Port == 9100).Select(s => s.ContentRange).ToList();
+        Assert.Equal("bytes */614400", puts[0]);
+        Assert.Equal(File.ReadAllBytes(path), _net.Received.ToArray());
+        Assert.Empty(after.DriveUploads.All());
+    }
+
+    [Fact]
+    public void A_power_cut_offset_is_never_trusted_when_the_queue_is_read_back()
+    {
+        // No stop ran (power lost): the file says the offset was confirmed, yet Google may hold more.
+        var store = new DriveUploadStore(Data, new XorProtector());
+        Assert.True(store.Add(new DriveUploadEntry(FileId, "a.pdf", 614_400, _now, Offset: Chunk, OffsetKnown: true)));
+        Assert.True(store.Get(FileId)!.OffsetKnown); // in this run it is kept
+        var read = new DriveUploadStore(Data, new XorProtector()).Get(FileId)!;
+        Assert.Equal(((long)Chunk, false), (read.Offset, read.OffsetKnown));
+    }
+
+    [Fact]
+    public async Task Try_again_asks_google_where_it_is_before_sending_more()
+    {
+        Backend();
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked());
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        sync.DriveUploads.Update(FileId, e => e with { Offset = Chunk, OffsetKnown = true, Failed = true, FailReason = "other" });
+        sync.Ask(new FileAsk(FileAsk.DriveRetry, FileId));
+        Assert.False(sync.DriveUploads.Get(FileId)!.OffsetKnown);
+        await sync.SyncDriveAsync("tok", CancellationToken.None);
+        Assert.Equal("bytes */614400", _net.Seen.First(s => s.Uri.Port == 9100).ContentRange);
+    }
+
+    [Fact]
+    public async Task Cancel_on_a_move_job_keeps_the_file_shared_and_tells_the_server_cancelled()
+    {
+        Backend(withUpload: false);
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked());
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.Equal(1, sync.OnDriveJobs([FileId]));
+        sync.Ask(new FileAsk(FileAsk.DriveCancel, FileId));
+        Assert.False(sync.Store.Get(FileId)!.StopAsked); // the owner's move, cancelled: sharing goes on
+        Assert.Null(sync.Snapshot.Uploads);              // no "Upload cancelled. This file wasn't sent."
+        await sync.SyncDriveAsync("tok", CancellationToken.None);
+        Assert.Equal("{\"reason\":\"cancelled\"}", Assert.Single(Calls("POST", "/drive/failed/")).Body);
+        Assert.Empty(sync.DriveUploads.All());
+        Assert.True(sync.Store.Get(FileId)!.Active);
+    }
+
+    [Theory]
+    [InlineData(FileAsk.DriveCancel)]
+    [InlineData(FileAsk.DriveKeep)]
+    public async Task Cancel_or_keep_after_google_finished_tells_the_server_done_not_failed(string action)
+    {
+        Backend();
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked());
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        sync.DriveUploads.Update(FileId, e => e with { DriveFileId = DriveId, Offset = e.Size, OffsetKnown = true }); // Google has it all
+        sync.Ask(new FileAsk(action, FileId));
+        await sync.SyncDriveAsync("tok", CancellationToken.None);
+
+        Assert.Equal($"{{\"drive_file_id\":\"{DriveId}\"}}", Assert.Single(Calls("POST", "/drive/done/")).Body);
+        Assert.Empty(Calls("POST", "/drive/failed/")); // the bytes never sit in Drive with nothing pointing at them
+        Assert.Empty(sync.DriveUploads.All());
+        Assert.Equal(action == FileAsk.DriveCancel, sync.Store.Get(FileId)!.StopAsked); // a Cancel still stops the line
+    }
+
+    [Fact]
+    public async Task A_308_that_keeps_nothing_waits_instead_of_sending_again_at_once()
+    {
+        var chunkPuts = 0;
+        Backend(more: r =>
+        {
+            if (r.Uri.Port == 9100)
+            {
+                if (r.ContentRange is { } cr && !cr.StartsWith("bytes */", StringComparison.Ordinal))
+                {
+                    chunkPuts++;
+                }
+                return new HttpResponseMessage((HttpStatusCode)308); // no Range: Google kept nothing
+            }
+            return null;
+        });
+        var outbox = new MessageOutbox(Widget);
+        Queue(outbox, Picked());
+        var sync = Sync(outbox);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        await sync.SyncDriveAsync("tok", CancellationToken.None);
+        Assert.Equal(1, chunkPuts);
+        var entry = Assert.Single(sync.DriveUploads.All());
+        Assert.NotNull(entry.RetryAt);
+        Assert.False(entry.OffsetKnown);
+        Assert.False(sync.DriveDue);
+    }
+
+    [Fact]
+    public void A_chunks_deadline_grows_with_its_size_for_slow_lines()
+    {
+        Assert.Equal(ChatFileTransfer.DrivePutDeadline, ChatFileTransfer.DriveDeadlineFor(0));
+        // 8 MiB at 16 KiB/s = 512 s on top of the 5 minutes: a 128 kbps line still finishes a chunk.
+        Assert.Equal(ChatFileTransfer.DrivePutDeadline + TimeSpan.FromSeconds(512), ChatFileTransfer.DriveDeadlineFor(8 * 1024 * 1024));
+        Assert.True(ChatFileTransfer.DriveDeadlineFor(64L * 1024 * 1024) > TimeSpan.FromMinutes(70));
+    }
+
+    [Fact]
+    public async Task A_chat_file_waits_for_its_conversation_kind_then_goes_with_its_target()
+    {
+        Backend();
+        var outbox = new MessageOutbox(Widget);
+        var sync = Sync(outbox);
+        sync.ConversationKind = _ => null; // right after a start: the chat list isn't read yet
+        Queue(outbox, Picked(), key: "conv:3");
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain(_net.Seen, s => s.Method == HttpMethod.Post && s.Path == "/api/devices/chat/files/"); // it waits
+
+        sync.ConversationKind = id => id == 3 ? "group" : null; // the list came
+        _now = _now.AddMinutes(1);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.Contains("\"target\":{\"kind\":\"group\",\"id\":3}", Assert.Single(Calls("POST", "/api/devices/chat/files/"),
+            s => s.Path == "/api/devices/chat/files/").Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_chat_file_whose_kind_never_comes_goes_without_a_target_after_the_wait()
+    {
+        Backend();
+        var outbox = new MessageOutbox(Widget);
+        var sync = Sync(outbox);
+        sync.ConversationKind = _ => null;
+        Queue(outbox, Picked(), key: "conv:77");
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        _now = _now.AddMinutes(1);
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.DoesNotContain(_net.Seen, s => s.Method == HttpMethod.Post && s.Path == "/api/devices/chat/files/");
+        _now = _now + ChatFileSync.KindWait;
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        var reg = Assert.Single(Calls("POST", "/api/devices/chat/files/"), s => s.Path == "/api/devices/chat/files/");
+        Assert.DoesNotContain("target", reg.Body, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task On_a_1_7_backend_a_chat_file_never_waits_for_a_kind()
+    {
+        Backend(drive: false);
+        var outbox = new MessageOutbox(Widget);
+        var sync = Sync(outbox);
+        sync.ConversationKind = _ => null;
+        Queue(outbox, Picked(), key: "conv:77");
+        await sync.SyncSendAsync("tok", CancellationToken.None);
+        Assert.Single(Calls("POST", "/api/devices/chat/files/"), s => s.Path == "/api/devices/chat/files/"); // v1.7 exactly
+    }
+
+    [Fact]
+    public void A_file_error_is_logged_without_its_path()
+    {
+        var said = ChatFileSync.Describe(new IOException(@"The process cannot access the file 'C:\Users\Priya\Documents\salary-review.xlsx'."));
+        Assert.DoesNotContain("salary-review", said, StringComparison.Ordinal);
+        Assert.StartsWith("IOException 0x", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("Priya", ChatFileSync.Describe(new UnauthorizedAccessException(@"Access to the path 'C:\Users\Priya\x.pdf' is denied.")),
+            StringComparison.Ordinal);
+        Assert.Equal("The network went away.", ChatFileSync.Describe(new HttpRequestException("The network went away.")));
+    }
+
+    [Fact]
+    public void A_long_search_is_cut_to_100_characters_by_one_rule()
+    {
+        var sync = Sync();
+        var words = new string('a', 150);
+        sync.Ask(new FileAsk(FileAsk.Search, "", Name: "  " + words + " ", Folder: ""));
+        Assert.Equal(DriveFiles.SearchQuery(words), sync.Snapshot.Search!.Query);
+        Assert.Equal(DriveFiles.MaxQuery, sync.Snapshot.Search.Query.Length);
+    }
+
+    [Fact]
+    public void WN6_golden_a_drive_file_and_its_ticket_read_with_the_frozen_1_5_and_1_7_reader()
+    {
+        var json = FileJson(drive: """{"state": "ready"}""", opens: "anywhere", expires: "null", extra: ", \"some_later_key\": {\"x\": [1, 2]}");
+        var old = FrozenAgentReader.FromJson(json)!;
+        Assert.Equal((FileId, 600L * 1024), (old.Id, old.Size));
+        Assert.Null(old.ExpiresAt);
+        Assert.True(old.AvailableAt(_now));
+        Assert.True(old.AvailableAt(_now.AddYears(2))); // no keep date on a Drive file: still opens
+        var ticket = FrozenAgentReader.TicketFromJson($$"""
+            {"url": "https://dev.backend.zinwe.io/relay/drive/{{FileId}}?t=get", "inline_url": "https://dev.backend.zinwe.io/relay/drive/{{FileId}}?t=get&inline=1",
+             "status_url": "https://dev.backend.zinwe.io/relay/status/{{FileId}}?t=get", "expires_at": "2026-12-10T09:45:00Z"}
+            """, _now)!;
+        Assert.Equal("/relay/drive/" + FileId, ticket.Url.AbsolutePath);
+        Assert.NotNull(ticket.InlineUrl);
+        // A stopped or missing Drive file reads as not available to them ("gone" for missing, §3.7.4).
+        Assert.False(FrozenAgentReader.FromJson(FileJson(drive: """{"state": "missing"}""", expires: "null").Replace("\"state\": \"ok\"", "\"state\": \"gone\"", StringComparison.Ordinal))!.AvailableAt(_now));
+        // Today's reader still agrees with the frozen one on the same answer.
+        var now18 = ChatFiles.FromJson(json)!;
+        Assert.Equal((old.Id, old.Size, old.AvailableAt(_now)), (now18.Id, now18.Size, now18.AvailableAt(_now)));
+    }
 
     // ---- Move jobs ------------------------------------------------------------------------------------------------
 

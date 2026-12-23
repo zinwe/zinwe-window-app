@@ -137,22 +137,37 @@ public sealed record DriveSession(Uri SessionUrl, DateTimeOffset ExpiresAt, long
     public static long NormalChunk(long chunk) =>
         chunk is >= ChunkUnit and <= 64 * 1024 * 1024 && chunk % ChunkUnit == 0 ? chunk : DefaultChunkBytes;
 
+    /// <summary>The only host a session URL may name (the backend opens sessions on <c>https://www.googleapis.com/upload/drive/v3/files</c>).</summary>
+    public const string UploadHost = "www.googleapis.com";
+
     /// <summary>
-    /// A session URL we PUT a member's file to: https on Google's upload host (<c>*.googleapis.com</c>), or loopback http
-    /// for a local fake. Anything else is refused, so a bad answer can't send a file somewhere else.
+    /// Tests only: a loopback http session URL (a local fake of Google) is taken too. Never set by the service, so a
+    /// release build PUTs a member's file to Google's upload path and nowhere else (a port any local process could
+    /// listen on is refused).
     /// </summary>
-    public static Uri? SessionUri(string? url)
+    internal static bool AllowLoopbackForTests { get; set; }
+
+    /// <summary>
+    /// A session URL we PUT a member's file to: <c>https://www.googleapis.com/upload/drive/…</c> on the default port, and
+    /// nothing else (no other googleapis host such as a storage bucket, no other path). Anything else is refused, so a bad
+    /// answer can't send a file somewhere else.
+    /// </summary>
+    public static Uri? SessionUri(string? url) => SessionUri(url, AllowLoopbackForTests);
+
+    /// <summary><see cref="SessionUri(string?)"/> with the loopback switch given (tests check both ways).</summary>
+    internal static Uri? SessionUri(string? url, bool allowLoopback)
     {
-        if (url is not { Length: > 0 and < 4096 } || !Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        if (url is not { Length: > 0 and < 4096 } || !Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.UserInfo.Length > 0)
         {
             return null;
         }
-        if (uri.Scheme == Uri.UriSchemeHttps
-            && (uri.Host.Equals("googleapis.com", StringComparison.OrdinalIgnoreCase) || uri.Host.EndsWith(".googleapis.com", StringComparison.OrdinalIgnoreCase)))
+        if (uri.Scheme == Uri.UriSchemeHttps && uri.IsDefaultPort
+            && uri.Host.Equals(UploadHost, StringComparison.OrdinalIgnoreCase)
+            && uri.AbsolutePath.StartsWith("/upload/drive/", StringComparison.Ordinal))
         {
             return uri;
         }
-        return uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback ? uri : null;
+        return allowLoopback && uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback ? uri : null;
     }
 }
 
@@ -183,6 +198,16 @@ public static class DriveFiles
     public static readonly System.Text.RegularExpressions.Regex Command =
         new(@"^/drive(?:\s+(.*))?$", System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant,
             TimeSpan.FromMilliseconds(100));
+
+    /// <summary>The longest search the service sends (longer words are cut here, by the tray and the service alike).</summary>
+    public const int MaxQuery = 100;
+
+    /// <summary>The search words as the service sends them: trimmed, at most <see cref="MaxQuery"/> characters.</summary>
+    public static string SearchQuery(string? q)
+    {
+        var t = (q ?? "").Trim();
+        return t.Length > MaxQuery ? t[..MaxQuery] : t;
+    }
 
     /// <summary>The search text of a <c>/drive …</c> command ("" for bare /drive), or null when the text isn't one.</summary>
     public static string? CommandQuery(string? text)
@@ -303,6 +328,10 @@ public static class DriveFiles
     public const string PickerEmpty = "No Drive files yet";
     public const string PickerEmptySub = "Files your team sends to Google Drive show here, ready to use again.";
     public const string PickerNoKind = "No files of this kind";
+    public const string PickerNoMatchSub = "Try another name, or pick All.";
+    public const string SearchFailedText = "Couldn’t search Drive. Check your connection.";
+    public const string SearchingText = "Searching…";
+    public const string OnDriveBadge = "On Google Drive";
     public const string AddText = "Add";
     public const string NoVideosOnTask = " Videos can’t be added to a task.";
     public const string SendToDrive = "Send to Google Drive";
@@ -402,7 +431,9 @@ public static class DriveFiles
     public static string TaskRowMeta(ChatFile file, string? first) =>
         ChatFiles.FormatSize(file.Size) + " · " + (file.OpensAnywhereNow ? OpensAnywhereText : OpensWhileOn(file.FirstName(first)));
 
-    /// <summary>The task panel's note (a team task; or a private one).</summary>
+    /// <summary>
+    /// The task panel's note (board WinTaskDetail: shown only while Drive is connected; a team task, or a private one).
+    /// </summary>
     public static string TaskPanelNote(string? company, bool privateTask) => privateTask
         ? "This task is private, so files from this PC stay on this PC. They open while it is on. Files from Drive open anywhere."
         : $"New files go to {Possessive(company, "your company")} Google Drive and open anywhere. Older files open while their PC is on.";

@@ -146,7 +146,7 @@ internal static class DriveViews
         return panel;
     }
 
-    /// <summary>One choice of the ask sheet: a radio-like row (icon, title, line), picked or not.</summary>
+    /// <summary>One choice of the ask sheet: a radio row (icon, title, line), picked or not (a radio button to a screen reader).</summary>
     private static Button Option(string icon, string title, string line, bool picked, Action pick)
     {
         var grid = new Grid();
@@ -165,9 +165,8 @@ internal static class DriveViews
             CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(picked ? 2 : 1), Padding = new Thickness(10, 8, 10, 8),
             Margin = new Thickness(0, 0, 0, 6), Child = grid,
         }.Res(Border.BackgroundProperty, "Z.Surface").Res(Border.BorderBrushProperty, picked ? "Z.Orange" : "Z.Line");
-        var b = Tv.Bare(border, pick, title + ". " + line);
+        var b = DriveA11y.BareChoice(border, picked, pick, title + ". " + line);
         b.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        AutomationProperties.SetItemStatus(b, picked ? "Selected" : "");
         return b;
     }
 
@@ -177,7 +176,7 @@ internal static class DriveViews
     internal static FrameworkElement Bar(int percent, string name)
     {
         var p = Math.Clamp(percent, 0, 100);
-        var grid = new Grid { Height = 4, Margin = new Thickness(0, 5, 0, 0), Tag = p };
+        var grid = new ProgressGrid { Height = 4, Margin = new Thickness(0, 5, 0, 0), Tag = p, Value = p }; // a progress bar to a screen reader
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(p, 0.001), GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(100 - p, 0.001), GridUnitType.Star) });
         var track = new Border { CornerRadius = new CornerRadius(2) };
@@ -419,7 +418,8 @@ internal sealed class DrivePickerView : ContentControl
             return;
         }
         var rows = _m.DriveRows;
-        var print = p.Kind + "|" + (rows is null ? "…" : string.Join(",", rows.Select(r => r.File.Id)));
+        var failed = rows is null && _m.DriveSearchFailed;
+        var print = p.Kind + "|" + (failed ? "failed" : rows is null ? "…" : string.Join(",", rows.Select(r => r.File.Id)));
         if (print == _drawn)
         {
             return;
@@ -429,15 +429,29 @@ internal sealed class DrivePickerView : ContentControl
         foreach (var (kind, label) in DriveFiles.Chips(p.ForTask))
         {
             var on = p.Kind == kind;
-            var chip = Tv.Btn(label, on, () => _m.SearchDrive(_search.Text, kind), label, compact: true);
+            var chip = DriveA11y.ChipChoice(label, on, () => _m.SearchDrive(_search.Text, kind));
             chip.Margin = new Thickness(0, 0, 6, 0);
-            AutomationProperties.SetItemStatus(chip, on ? "Selected" : "");
             _chips.Children.Add(chip);
         }
         _rows.Children.Clear();
+        if (failed)
+        {
+            // Offline or a server error, with nothing older to show: say so, never "Searching…" for ever.
+            var box = new StackPanel { Margin = new Thickness(0, 14, 0, 14), HorizontalAlignment = HorizontalAlignment.Center };
+            var t = Ui.Text(DriveFiles.SearchFailedText, 13, FontWeights.SemiBold, wrap: true);
+            t.TextAlignment = TextAlignment.Center;
+            box.Children.Add(t);
+            var retry = Tv.Btn(DriveFiles.TryAgainText, false, _m.RetryDriveSearch, DriveFiles.TryAgainText, compact: true);
+            retry.HorizontalAlignment = HorizontalAlignment.Center;
+            retry.Margin = new Thickness(0, 8, 0, 0);
+            box.Children.Add(retry);
+            AutomationProperties.SetLiveSetting(box, AutomationLiveSetting.Polite);
+            _rows.Children.Add(box);
+            return;
+        }
         if (rows is null)
         {
-            _rows.Children.Add(Ui.Text("Searching…", 12.5, fg: "Z.Muted"));
+            _rows.Children.Add(Ui.Text(DriveFiles.SearchingText, 12.5, fg: "Z.Muted"));
             return;
         }
         if (_m.DriveEmpty is { } empty)

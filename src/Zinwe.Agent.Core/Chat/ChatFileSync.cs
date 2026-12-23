@@ -281,7 +281,7 @@ public sealed partial class ChatFileSync
         catch (Exception e) when (IsDeferred(e, ct))
         {
             _nextInfo = now + InfoRetry;
-            _logger.LogDebug("File sharing info deferred: {Error}", e.Message);
+            _logger.LogDebug("File sharing info deferred: {Error}", Describe(e));
         }
         catch (DeviceRejectedException)
         {
@@ -310,7 +310,7 @@ public sealed partial class ChatFileSync
             catch (Exception e) when (IsDeferred(e, ct))
             {
                 BackOff(item.Id);
-                _logger.LogDebug("Sending a file deferred: {Error}", e.Message);
+                _logger.LogDebug("Sending a file deferred: {Error}", Describe(e));
                 break; // the network is down: the rest wait too, in order
             }
             catch (DeviceRejectedException)
@@ -320,7 +320,7 @@ public sealed partial class ChatFileSync
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 BackOff(item.Id);
-                _logger.LogWarning("Could not read a file to send: {Error}", e.Message);
+                _logger.LogWarning("Could not read a file to send: {Error}", Describe(e));
             }
         }
 
@@ -330,7 +330,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (IsDeferred(e, ct))
         {
-            _logger.LogDebug("File news for the server deferred: {Error}", e.Message);
+            _logger.LogDebug("File news for the server deferred: {Error}", Describe(e));
         }
         catch (DeviceRejectedException)
         {
@@ -407,12 +407,18 @@ public sealed partial class ChatFileSync
                 _logger.LogInformation("Put a file on a task");
                 break;
             case OwnTaskOutcome.Gone:
-                Store.Remove(fileId);
+                if (!byRef)
+                {
+                    Store.Remove(fileId); // a file_ref names the ORIGINAL: this PC still holds that one where it was shared
+                }
                 Fail(item, TaskFiles.GoneTaskText, "the task is gone");
                 break;
             default:
-                Store.Remove(fileId);
-                _outbox.Update(item.Id, i => i with { FileId = null, UploadedAt = null }); // a Retry registers it again
+                if (!byRef)
+                {
+                    Store.Remove(fileId);
+                    _outbox.Update(item.Id, i => i with { FileId = null, UploadedAt = null }); // a Retry registers it again
+                }
                 Fail(item, error ?? ChatFiles.FailedText, "attach refused (" + outcome + ")");
                 break;
         }
@@ -491,6 +497,42 @@ public sealed partial class ChatFileSync
     // Own-task files waiting for their task's server id: since when (this run of the service).
     private readonly Dictionary<string, DateTimeOffset> _todoWaits = new(StringComparer.Ordinal);
 
+    // v1.8: chat files waiting for their conversation's kind (group or direct), since when (this run of the service).
+    private readonly Dictionary<string, DateTimeOffset> _kindWaits = new(StringComparer.Ordinal);
+
+    /// <summary>How long a chat file waits for the chat list to say whether its conversation is a group or a direct chat.</summary>
+    public static readonly TimeSpan KindWait = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// v1.8: a file for <c>conv:N</c> on a Drive backend while the chat list doesn't know that conversation yet (right after
+    /// a start): without a target the server would keep it on this PC for good, against the owner's Drive rule. So it
+    /// waits (backed off) until the kind is known, at most <see cref="KindWait"/>; then it goes with no target. True = wait.
+    /// </summary>
+    private bool WaitForKind(OutboxReply item, long? taskId)
+    {
+        if (taskId is not null || _info?.Drive is null || ConversationKind is not { } kindOf
+            || ChatKeys.Parse(item.ChatKey ?? "") is not ("conv", var conv) || kindOf(conv) is not null)
+        {
+            lock (_lock)
+            {
+                _kindWaits.Remove(item.Id);
+            }
+            return false;
+        }
+        DateTimeOffset since;
+        lock (_lock)
+        {
+            since = _kindWaits.TryGetValue(item.Id, out var first) ? first : _kindWaits[item.Id] = _clock();
+        }
+        if (_clock() - since >= KindWait)
+        {
+            _logger.LogInformation("A chat file went without a Drive target: its chat's kind wasn't known");
+            return false;
+        }
+        BackOff(item.Id);
+        return true;
+    }
+
     private async Task SendOneAsync(string token, OutboxReply item, CancellationToken ct)
     {
         var target = TaskFiles.Parse(item.ChatKey);
@@ -549,6 +591,10 @@ public sealed partial class ChatFileSync
             if (size > info.MaxBytes)
             {
                 Fail(item, ChatFiles.TooBigText(info.MaxBytes), "too big for the plan");
+                return;
+            }
+            if (WaitForKind(item, taskId))
+            {
                 return;
             }
             var name = ChatFiles.SafeName(item.FileName ?? Path.GetFileName(item.FilePath));
@@ -631,7 +677,8 @@ public sealed partial class ChatFileSync
         bool again;
         lock (_lock)
         {
-            again = result is { Outcome: ChatWriteOutcome.Refused, Field: "file_id" } && _reregistered.Add(item.Id);
+            // Never for a file_ref: it names the original (held here for its own line), not a registration of this item.
+            again = !byRef && result is { Outcome: ChatWriteOutcome.Refused, Field: "file_id" } && _reregistered.Add(item.Id);
         }
         if (again)
         {
@@ -731,7 +778,7 @@ public sealed partial class ChatFileSync
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException)
             {
-                _logger.LogDebug("Could not hash a shared file: {Error}", e.Message);
+                _logger.LogDebug("Could not hash a shared file: {Error}", Describe(e));
             }
         });
         lock (_lock)
@@ -897,7 +944,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (IsDeferred(e, ct) || e is DeviceRejectedException)
         {
-            _logger.LogDebug("The relay wait failed: {Error}", e.Message);
+            _logger.LogDebug("The relay wait failed: {Error}", Describe(e));
             await _delay(TimeSpan.FromSeconds(Math.Min(60, 5 * Math.Pow(2, failures))), ct);
             return failures + 1;
         }
@@ -954,7 +1001,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (IsDeferred(e, ct) || e is IOException or UnauthorizedAccessException)
         {
-            _logger.LogDebug("Sending a shared file failed: {Error}", e.Message);
+            _logger.LogDebug("Sending a shared file failed: {Error}", Describe(e));
         }
         finally
         {
@@ -1033,7 +1080,7 @@ public sealed partial class ChatFileSync
             }
             catch (Exception e) when (IsDeferred(e, ct) || e is DeviceRejectedException or IOException or UnauthorizedAccessException)
             {
-                _logger.LogDebug("A thumbnail wasn't fetched: {Error}", e.Message);
+                _logger.LogDebug("A thumbnail wasn't fetched: {Error}", Describe(e));
                 state = new FileState(ask.Id, FileState.Failed);
             }
             lock (_lock)
@@ -1100,7 +1147,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or InvalidOperationException)
         {
-            _logger.LogWarning("A download from the chat failed: {Error}", e.Message);
+            _logger.LogWarning("A download from the chat failed: {Error}", Describe(e));
             Set(d, d.State with { State = FileState.Failed, Error = ChatFiles.DownloadFailedText });
         }
     }
@@ -1193,7 +1240,7 @@ public sealed partial class ChatFileSync
             }
             catch (Exception e) when (IsDeferred(e, ct))
             {
-                _logger.LogDebug("A download was cut: {Error}", e.Message);
+                _logger.LogDebug("A download was cut: {Error}", Describe(e));
                 if (++tries >= MaxNetworkTries)
                 {
                     return d.State with { State = FileState.Failed, Error = ChatFiles.DownloadFailedText };
@@ -1247,7 +1294,7 @@ public sealed partial class ChatFileSync
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
-            _logger.LogWarning("Could not write a download where the member chose: {Error}", e.Message);
+            _logger.LogWarning("Could not write a download where the member chose: {Error}", Describe(e));
             return null;
         }
     }, null);
@@ -1483,4 +1530,12 @@ public sealed partial class ChatFileSync
 
     private static bool IsDeferred(Exception e, CancellationToken ct) =>
         e is HttpRequestException or TaskCanceledException && !ct.IsCancellationRequested;
+
+    /// <summary>
+    /// What a log line may say about an error: a file error's message carries the member's full path (so the file name),
+    /// so only its type and HResult are written; a network error's own message is kept.
+    /// </summary>
+    internal static string Describe(Exception e) => e is IOException or UnauthorizedAccessException
+        ? e.GetType().Name + " 0x" + e.HResult.ToString("X8", System.Globalization.CultureInfo.InvariantCulture)
+        : e.Message;
 }

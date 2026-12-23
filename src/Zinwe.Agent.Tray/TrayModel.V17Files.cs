@@ -81,7 +81,11 @@ public sealed partial class TrayModel
     /// Files picked, dropped or pasted onto a task: each checked (no video or audio, the plan's size, 20 a task), then
     /// queued for the service, which keeps them on this PC and puts them on the task. True when any are on their way.
     /// </summary>
-    public bool AttachToTask(TaskItem it, IEnumerable<string> paths)
+    /// <remarks>
+    /// v1.8: under an "Ask each time" rule a team task's files wait for the ask sheet first (<see cref="DriveAsking"/> is
+    /// then set and false is returned; the view shows the sheet); the choice comes back here as <paramref name="storeChoice"/>.
+    /// </remarks>
+    public bool AttachToTask(TaskItem it, IEnumerable<string> paths, string? storeChoice = null)
     {
         if (TaskFileKey(it) is not { } key || !TaskFilesShown(it))
         {
@@ -102,9 +106,14 @@ public sealed partial class TrayModel
         {
             return false;
         }
+        if (storeChoice is null && AskForTask(key, it, ok))
+        {
+            return false; // the ask sheet first; nothing is queued yet
+        }
+        var choice = DriveAware && storeChoice is OutboxReply.StoreDrive or OutboxReply.StorePc ? storeChoice : null;
         var items = ok.Select((p, i) => new OutboxReply("copy:" + Guid.NewGuid().ToString("N"), "", DateTimeOffset.UtcNow.AddTicks(i),
             OutboxReply.ChatFileKind, ChatKey: key, FilePath: p.Path, FileName: Path.GetFileName(p.Path), FileSize: p.Size,
-            Mime: ChatFiles.MimeOf(p.Path))).ToList();
+            Mime: ChatFiles.MimeOf(p.Path), StoreChoice: choice)).ToList();
         _copying.AddRange(items);
         Raise();
         LastFileQueued = QueueFilesAsync(key, items, []);
@@ -233,7 +242,9 @@ public sealed partial class TrayModel
             return false;
         }
         var held = Form.EditId is { } id && Item(id) is { } it ? TaskFilesOf(it).Count + TaskUploads(it).Count : 0;
-        var (ok, words) = CheckTaskFiles(paths.Where(p => !Form.FileList.Contains(p, StringComparer.OrdinalIgnoreCase)), held + Form.FileList.Count);
+        // v1.8: Drive files picked on the sheet count toward the 20 too.
+        var (ok, words) = CheckTaskFiles(paths.Where(p => !Form.FileList.Contains(p, StringComparer.OrdinalIgnoreCase)),
+            held + Form.FileList.Count + Form.DriveList.Count);
         if (words.Count > 0)
         {
             ShowSnack(string.Join(" ", words), [("OK", CloseSnack)]);

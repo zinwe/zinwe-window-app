@@ -43,15 +43,29 @@ internal static class TaskFilesView
         if (m.CanAddTaskFiles(it))
         {
             Button? add = null;
-            add = AddRow(TaskFiles.AddText, () => OpenMenu(add!, paths => m.AttachToTask(it, paths), m, TrayModel.TaskFileKey(it)));
+            add = AddRow(TaskFiles.AddText, () => OpenMenu(add!, paths => AttachAsking(add!, m, it, paths), m, TrayModel.TaskFileKey(it)));
             stack.Children.Add(add);
         }
-        // v1.8: with Drive, the note says where new files go (a private task's PC files stay on the PC).
-        var note = Ui.Text(m.DriveAware ? DriveFiles.TaskPanelNote(m.Status?.CompanyName, it.Own) : TaskFiles.Note, 12.5, fg: "Z.Muted", wrap: true);
+        // v1.8: with Drive connected, the note says where new files go (a private task's PC files stay on the PC).
+        var note = Ui.Text(m.TaskFilesNote(it), 12.5, fg: "Z.Muted", wrap: true);
         note.Margin = new Thickness(0, 8, 0, 0);
         stack.Children.Add(note);
         AutomationProperties.SetName(stack, TaskFiles.SectionLabel(files.Count + uploads.Count));
         return stack;
+    }
+
+    /// <summary>
+    /// Files picked, dropped or pasted onto task <paramref name="it"/>: they go on it, or (an "Ask each time" rule on a team
+    /// task) the ask sheet opens over <paramref name="host"/> first and they go with the member's choice.
+    /// </summary>
+    internal static bool AttachAsking(FrameworkElement host, TrayModel m, TaskItem it, IReadOnlyList<string> paths)
+    {
+        var queued = m.AttachToTask(it, paths);
+        if (!queued && m.DriveAsking is not null)
+        {
+            DriveViews.ShowAsk(host, m, () => { });
+        }
+        return queued;
     }
 
     private static Border Card(UIElement child) => new Border
@@ -82,16 +96,50 @@ internal static class TaskFilesView
         {
             return RefusedRow(m, f, refused, texts, grid);
         }
+        // v1.8 (board WinTaskDetail taskDrive): my own upload to Drive shows its percent and a bar, with Cancel (or Try
+        // again after a failure); a Drive file gets the Drive mark before "245 KB · Opens anywhere".
+        var upload = stateLine is null && f.Mine == true ? m.DriveUploadOf(f.Id) : null;
         var line = stateLine ?? (download is { Busy: true }
             ? download.State == Core.Chat.FileState.Waiting ? TaskFiles.OpensWhileText(f.FirstName()) : "Downloading…"
             : m.DriveTaskMeta(f) ?? TaskFiles.Meta(f)); // v1.8: "245 KB · Opens anywhere"
-        var lineText = Ui.Text(line, 12, fg: stateLine is not null && !gone ? "Z.WarnInk" : "Z.Muted", trim: true);
+        var warn = (stateLine is not null && !gone) || upload is { State: DriveUploadState.Failed or DriveUploadState.Cancelled };
+        var lineText = Ui.Text(line, 12, fg: warn ? "Z.WarnInk" : "Z.Muted", trim: true);
         lineText.ToolTip = line;
-        texts.Children.Add(lineText);
+        if (stateLine is null && upload is null && f.OpensAnywhereNow && m.DriveAware)
+        {
+            var meta = new StackPanel { Orientation = Orientation.Horizontal };
+            var mark = Ui.Glyph(DriveViews.IcoDrive, 12, "Z.Ok", 1.8);
+            mark.Margin = new Thickness(0, 0, 4, 0);
+            mark.VerticalAlignment = VerticalAlignment.Center;
+            AutomationProperties.SetName(mark, DriveFiles.OnDriveBadge);
+            meta.Children.Add(mark);
+            meta.Children.Add(lineText);
+            texts.Children.Add(meta);
+        }
+        else
+        {
+            texts.Children.Add(lineText);
+        }
+        if (upload is { State: DriveUploadState.Uploading } up)
+        {
+            texts.Children.Add(DriveViews.Bar(up.Percent, DriveFiles.UploadingName(f.Name, up.Percent)));
+        }
         Grid.SetColumn(texts, 1);
         grid.Children.Add(texts);
         var tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        if (stateLine is null && download is not { Busy: true })
+        if (upload is { State: DriveUploadState.Uploading or DriveUploadState.Waiting })
+        {
+            var cancel = Tv.Btn(DriveFiles.CancelText, false, () => m.CancelDriveUpload(f.Id), DriveFiles.CancelName(f.Name), compact: true);
+            cancel.Margin = new Thickness(8, 0, 0, 0);
+            tools.Children.Add(cancel);
+        }
+        else if (upload is { State: DriveUploadState.Failed })
+        {
+            var retry = Tv.Btn(DriveFiles.TryAgainText, true, () => m.RetryDriveUpload(f.Id), DriveFiles.TryAgainText + " " + f.Name, compact: true);
+            retry.Margin = new Thickness(8, 0, 0, 0);
+            tools.Children.Add(retry);
+        }
+        else if (stateLine is null && download is not { Busy: true } && upload is not { State: DriveUploadState.Cancelled })
         {
             var open = Tv.Btn("Open", false, () => m.OpenTaskFile(f, f.FirstName()), "Open " + f.Name, compact: true);
             open.Margin = new Thickness(8, 0, 0, 0);
@@ -195,17 +243,21 @@ internal static class TaskFilesView
     {
         var menu = new ContextMenu { PlacementTarget = at, Placement = PlacementMode.Bottom };
         MenuItem? pendingDrive = null;
-        if (m is { DriveConnected: true } dm && driveTarget is not null && at is FrameworkElement host)
+        if (m is not null && DriveEntry(m, driveTarget) is { } entry && at is FrameworkElement host)
         {
-            var drive = new MenuItem { Header = DriveFiles.FromDrive, Icon = Ui.Glyph(DriveViews.IcoDrive, 16, "Z.Ink2", 1.8) };
+            // Board WinTaskDetail taskDriveMenu: "From Drive" with its line; turned off, with why, while Drive isn't connected.
+            var header = new StackPanel();
+            header.Children.Add(Ui.Text(entry.Label, 13.5));
+            header.Children.Add(Ui.Text(entry.Sub ?? "", 11.5, fg: "Z.Muted", wrap: true));
+            var drive = new MenuItem { Header = header, Icon = Ui.Glyph(DriveViews.IcoDrive, 16, "Z.Ink2", 1.8), IsEnabled = entry.Enabled };
             drive.Click += (_, _) =>
             {
-                if (dm.OpenDrivePicker(driveTarget, forTask: true))
+                if (m.OpenDrivePicker(driveTarget!, forTask: true))
                 {
-                    DriveViews.ShowPicker(host, dm);
+                    DriveViews.ShowPicker(host, m);
                 }
             };
-            AutomationProperties.SetName(drive, DriveFiles.FromDrive);
+            AutomationProperties.SetName(drive, entry.Label + ". " + entry.Sub);
             pendingDrive = drive;
         }
         foreach (var (label, photos, icon) in Choices)
@@ -231,6 +283,15 @@ internal static class TaskFilesView
         }
         menu.IsOpen = true;
     }
+
+    /// <summary>
+    /// The task menu's "From Drive" (null without Drive here, or with nowhere to put a file): on, with "Files already shared
+    /// in Zinwe", while Drive is connected; else off, with "Kitecrest hasn’t connected Google Drive yet".
+    /// </summary>
+    internal static DriveViews.MenuEntry? DriveEntry(TrayModel m, string? driveTarget) =>
+        !m.DriveAware || driveTarget is null ? null
+            : new(DriveViews.MenuEntry.Drive, DriveFiles.FromDrive,
+                m.DriveConnected ? DriveFiles.FromDriveSub : DriveFiles.DriveOffSub(m.Status?.CompanyName), m.DriveConnected);
 
     /// <summary>A Drive file picked on the add sheet: tile, name, "412 KB · On Drive · opens anywhere", ✕.</summary>
     private static FrameworkElement SheetDriveRow(TrayModel m, DriveSearchResult d)
@@ -297,7 +358,7 @@ internal static class TaskFilesView
             grid.Children.Add(tile);
             var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             texts.Children.Add(Ui.Text(name, 13.5, FontWeights.SemiBold, "Z.Ink", trim: true));
-            texts.Children.Add(Ui.Text(ChatFiles.FormatSize(size) + (m.DriveAware ? " · " + DriveFiles.StaysOnPc : ""), 12, fg: "Z.Muted"));
+            texts.Children.Add(Ui.Text(ChatFiles.FormatSize(size) + (m.DriveConnected ? " · " + DriveFiles.StaysOnPc : ""), 12, fg: "Z.Muted"));
             Grid.SetColumn(texts, 1);
             grid.Children.Add(texts);
             var x = Tv.Icon(Tv.IcoX, () => m.RemoveSheetFile(path), TaskFiles.RemoveText + " " + name, "Transparent", 11, "Z.Ink2", 2.4);
@@ -314,7 +375,7 @@ internal static class TaskFilesView
         add = AddRow(m.Form.FileList.Count + m.Form.DriveList.Count > 0 ? DriveFiles.AddMoreFiles : TaskFiles.AddFilesText,
             () => OpenMenu(add!, paths => m.AddSheetFiles(paths), m, TrayModel.SheetTarget));
         stack.Children.Add(add);
-        var note = Ui.Text(m.DriveAware ? DriveFiles.AddSheetNote : TaskFiles.SheetNote, 12, fg: "Z.Muted", wrap: true);
+        var note = Ui.Text(m.DriveConnected ? DriveFiles.AddSheetNote : TaskFiles.SheetNote, 12, fg: "Z.Muted", wrap: true); // board: only while Drive is connected
         note.Margin = new Thickness(0, 6, 0, 0);
         stack.Children.Add(note);
         return stack;

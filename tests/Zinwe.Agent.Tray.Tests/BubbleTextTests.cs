@@ -263,52 +263,69 @@ public sealed class BubbleTextTests(ITestOutputHelper output)
             Assert.True(differ <= old.Px.Length / 4 / 100, $"{when}: {differ} pixels differ"); // same words in the same places
     }
 
+    // Times the 500-line thread four ways (best of 3 each) on this STA thread.
+    private (long Before, long BeforeLinks, long Plain, long Links, long Worst) Time500()
+    {
+        long Time(Func<int, FrameworkElement> make)
+        {
+            var watch = Stopwatch.StartNew();
+            var panel = new StackPanel { Width = 264 };
+            for (var i = 0; i < 500; i++)
+            {
+                panel.Children.Add(make(i));
+            }
+            panel.Measure(new Size(264, double.PositiveInfinity));
+            panel.Arrange(new Rect(panel.DesiredSize));
+            return watch.ElapsedMilliseconds;
+        }
+        // The best of 3 runs: one slow run (GC, another build on this PC) says nothing about the code.
+        long Best(Func<int, FrameworkElement> make) => Enumerable.Range(0, 3).Min(_ => Time(make));
+        Time(i => BubbleText.Build("warm up https://zinwe.io 98204 10000 @Priya", ["Priya Nair"])); // JIT
+        Time(i => BubbleText.Build("warm up https://zinwe.io 98204 10000"));
+        // Team chat as it was: a TextBlock with bold "@Name"s and no links.
+        var before = Best(i => TeamThreadView.BodyText($"Line {i}: thanks @Priya, the photos are in the shared folder now.", ["Priya Nair"], 13.5));
+        // The admin chat as it was: a TextBlock with links (admin lines have no "@Name"s).
+        var beforeLinks = Best(i =>
+        {
+            var t = new TextBlock { FontSize = 13.5, TextWrapping = TextWrapping.Wrap };
+            ChatLinks.SetText(t, $"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}");
+            return t;
+        });
+        var plain = Best(i => BubbleText.Build($"Line {i}: thanks @Priya, the photos are in the shared folder now.", ["Priya Nair"]));
+        var links = Best(i => BubbleText.Build($"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}"));
+        // The worst case, a team line with a link, a number and an "@Name" on every one of 500 lines: a bold run next
+        // to the Copy buttons makes WPF's text layout about 2x slower. Reported (wave1-win.md), not held to 1 s.
+        var worst = Best(i => BubbleText.Build($"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000} @Priya", ["Priya Nair"]));
+        output.WriteLine($"500 lines laid out (best of 3): team chat TextBlock {before} ms, BubbleText {plain} ms; admin chat with a link and a number each: TextBlock {beforeLinks} ms, BubbleText {links} ms; team line with link, number and @Name each: BubbleText {worst} ms");
+        return (before, beforeLinks, plain, links, worst);
+    }
+
+    // Always runs (load-proof: each against its own TextBlock baseline, timed in the same run on the same CPU): the
+    // bubbles cost at most about twice today's text (measured 1.0-1.5x), the worst case at most 4x. It used to sit in
+    // the Timing test only, so a normal run never checked it (wave 15 review).
+    [Fact]
+    public void A_500_line_thread_costs_at_most_about_twice_todays_text()
+    {
+        OnSta(() =>
+        {
+            var t = Time500();
+            Assert.True(t.Plain < t.Before * 2 + 250, $"team {t.Plain} ms vs TextBlock {t.Before} ms");
+            Assert.True(t.Links < t.BeforeLinks * 2 + 250, $"admin with links {t.Links} ms vs TextBlock {t.BeforeLinks} ms");
+            Assert.True(t.Worst < t.BeforeLinks * 4 + 500, $"worst case {t.Worst} ms vs {t.BeforeLinks} ms"); // no worse than today's figure
+        });
+    }
+
+    // Spec W1's wall-clock limit (a 500-line thread opens in under 1 s on the dev PC; the worst case is accepted at
+    // 1.4 s, DECISIONS L31). A Timing test (L80): it runs apart, on a quiet PC.
     [TimingFact]
     [Trait("Category", Timing.Category)]
     public void A_500_line_thread_builds_quickly()
     {
         OnSta(() =>
         {
-            long Time(Func<int, FrameworkElement> make)
-            {
-                var watch = Stopwatch.StartNew();
-                var panel = new StackPanel { Width = 264 };
-                for (var i = 0; i < 500; i++)
-                {
-                    panel.Children.Add(make(i));
-                }
-                panel.Measure(new Size(264, double.PositiveInfinity));
-                panel.Arrange(new Rect(panel.DesiredSize));
-                return watch.ElapsedMilliseconds;
-            }
-            // The best of 3 runs: one slow run (GC, another build on this PC) says nothing about the code.
-            long Best(Func<int, FrameworkElement> make) => Enumerable.Range(0, 3).Min(_ => Time(make));
-            Time(i => BubbleText.Build("warm up https://zinwe.io 98204 10000 @Priya", ["Priya Nair"])); // JIT
-            Time(i => BubbleText.Build("warm up https://zinwe.io 98204 10000"));
-            // Team chat as it was: a TextBlock with bold "@Name"s and no links.
-            var before = Best(i => TeamThreadView.BodyText($"Line {i}: thanks @Priya, the photos are in the shared folder now.", ["Priya Nair"], 13.5));
-            // The admin chat as it was: a TextBlock with links (admin lines have no "@Name"s).
-            var beforeLinks = Best(i =>
-            {
-                var t = new TextBlock { FontSize = 13.5, TextWrapping = TextWrapping.Wrap };
-                ChatLinks.SetText(t, $"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}");
-                return t;
-            });
-            var plain = Best(i => BubbleText.Build($"Line {i}: thanks @Priya, the photos are in the shared folder now.", ["Priya Nair"]));
-            var links = Best(i => BubbleText.Build($"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}"));
-            // The worst case, a team line with a link, a number and an "@Name" on every one of 500 lines: a bold run next
-            // to the Copy buttons makes WPF's text layout about 2x slower. Reported (wave1-win.md), not held to 1 s.
-            var worst = Best(i => BubbleText.Build($"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000} @Priya", ["Priya Nair"]));
-            output.WriteLine($"500 lines laid out (best of 3): team chat TextBlock {before} ms, BubbleText {plain} ms; admin chat with a link and a number each: TextBlock {beforeLinks} ms, BubbleText {links} ms; team line with link, number and @Name each: BubbleText {worst} ms");
-            // Always (load-proof: each against its own TextBlock baseline, timed in the same run on the same CPU): the
-            // bubbles cost at most about twice today's text (measured 1.0-1.5x), the worst case at most 4x.
-            Assert.True(plain < before * 2 + 250, $"team {plain} ms vs TextBlock {before} ms");
-            Assert.True(links < beforeLinks * 2 + 250, $"admin with links {links} ms vs TextBlock {beforeLinks} ms");
-            Assert.True(worst < beforeLinks * 4 + 500, $"worst case {worst} ms vs {beforeLinks} ms"); // no worse than today's figure
-            // Spec W1's wall-clock limit (a 500-line thread opens in under 1 s on the dev PC; the worst case is accepted at
-            // 1.4 s, DECISIONS L31). A Timing test (L80): it runs apart, on a quiet PC.
-            Assert.True(plain < 1000 && links < 1000, $"team {plain} ms, admin with links {links} ms (spec: under 1 s)");
-            Assert.True(worst < 1400, $"worst case {worst} ms (DECISIONS L31: 1.4 s)");
+            var t = Time500();
+            Assert.True(t.Plain < 1000 && t.Links < 1000, $"team {t.Plain} ms, admin with links {t.Links} ms (spec: under 1 s)");
+            Assert.True(t.Worst < 1400, $"worst case {t.Worst} ms (DECISIONS L31: 1.4 s)");
         });
     }
 
