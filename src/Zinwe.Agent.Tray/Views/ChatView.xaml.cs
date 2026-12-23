@@ -844,8 +844,21 @@ public partial class ChatView : UserControl
 
     private void Send()
     {
+        // v1.8: "/drive" opens the Drive list; a rule "Ask each time" opens the ask sheet first.
+        if (Model is { } dm && DriveViews.TryCommand(this, dm, OutboxReply.AdminKey, Input.Text))
+        {
+            Input.Clear();
+            return;
+        }
         // v1.5: with picked files, the text is their caption (and may be empty).
         var sent = Model?.Attached(OutboxReply.AdminKey).Count > 0 ? Model.SendFiles(OutboxReply.AdminKey, Input.Text) : Model?.Send(Input.Text) == true;
+        if (!sent && Model is { DriveAsking: not null } am)
+        {
+            var caption = Input.Text;
+            Input.Clear();
+            DriveViews.ShowAsk(this, am, () => { }, () => Input.Text = caption);
+            return;
+        }
         if (sent)
         {
             Input.Clear();

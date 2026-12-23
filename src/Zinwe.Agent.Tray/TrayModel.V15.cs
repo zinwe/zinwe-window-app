@@ -281,7 +281,9 @@ public sealed partial class TrayModel
     /// Send the files in <paramref name="key"/>'s tray with <paramref name="caption"/> (on the last one): each queued for the
     /// service with one batch id (a file on a network or removable drive is copied first). True when they are on their way.
     /// </summary>
-    public bool SendFiles(string key, string? caption)
+    /// <remarks>v1.8 (FILE-02): when a Drive rule says "Ask each time" for one of them, the ask sheet opens first (false:
+    /// nothing went yet); <paramref name="storeChoice"/> = the member's answer, sent with each file.</remarks>
+    public bool SendFiles(string key, string? caption, string? storeChoice = null)
     {
         var drafts = Attached(key).ToList();
         if (drafts.Count == 0)
@@ -298,6 +300,11 @@ public sealed partial class TrayModel
             ShowSnack(ChatFiles.SharingOffText, [("OK", CloseSnack)]);
             return false;
         }
+        if (storeChoice is null && NeedsAsk(key, drafts))
+        {
+            AskWhere(key, caption, drafts.Count);
+            return false;
+        }
         foreach (var k in Aliases(key))
         {
             _attach.Remove(k);
@@ -307,7 +314,7 @@ public sealed partial class TrayModel
         var items = drafts.Select((d, i) => new OutboxReply("copy:" + Guid.NewGuid().ToString("N"), i == drafts.Count - 1 ? text : "",
             DateTimeOffset.UtcNow.AddTicks(i), OutboxReply.ChatFileKind, ChatKey: key, FilePath: d.Path, FileName: d.Name, FileSize: d.Size,
             BatchId: batch, Mime: d.Mime, ThumbB64: d.Thumb is { Length: > 0 } t ? Convert.ToBase64String(t) : null, Width: d.Width,
-            Height: d.Height, DurationS: d.DurationS)).ToList();
+            Height: d.Height, DurationS: d.DurationS, StoreChoice: DriveAware ? storeChoice : null)).ToList();
         _copying.AddRange(items);
         if (key == OutboxReply.AdminKey)
         {

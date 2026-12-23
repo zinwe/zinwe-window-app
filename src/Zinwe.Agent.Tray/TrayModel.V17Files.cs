@@ -43,8 +43,9 @@ public sealed partial class TrayModel
     /// <summary>Task files show on this task: the service read them (a 1.7 service and backend).</summary>
     public bool TaskFilesShown(TaskItem it) => Status?.FilesVersion is not null && it.Task.Attachments is not null && TaskFileKey(it) is not null;
 
-    /// <summary>Files can be added to this task from this PC now (files on, the task open).</summary>
-    public bool CanAddTaskFiles(TaskItem it) => FilesOn && TaskFilesShown(it) && !TeamTaskEngine.IsFinished(it.Task);
+    /// <summary>Files can be added to this task from this PC now (files on, whatever its status).</summary>
+    /// <remarks>L80(1): a finished task takes files too, as the backend and the web allow.</remarks>
+    public bool CanAddTaskFiles(TaskItem it) => FilesOn && TaskFilesShown(it);
 
     /// <summary>
     /// The task's files, without the ones this member is taking off. A take-off the backend refused (403, a 4xx) does not
@@ -252,13 +253,18 @@ public sealed partial class TrayModel
     }
 
     /// <summary>After the sheet saved own task <paramref name="t"/>: its files go to the service (they wait for its server id).</summary>
-    private void QueueSheetFiles(MemberTask t, IReadOnlyList<string> files)
+    private void QueueSheetFiles(MemberTask t, IReadOnlyList<string> files, IReadOnlyList<DriveSearchResult>? drive = null)
     {
-        if (files.Count == 0 || t.ClientId is not { Length: > 0 } cid || !SheetFilesOn)
+        if (t.ClientId is not { Length: > 0 } cid || !SheetFilesOn)
         {
             return;
         }
         var key = TaskFiles.TodoKey(cid);
+        QueueSheetDrive(key, drive ?? []); // v1.8: Drive files picked on the sheet (no copy: they are in Drive)
+        if (files.Count == 0)
+        {
+            return;
+        }
         var items = files.Select((p, i) =>
         {
             long size;

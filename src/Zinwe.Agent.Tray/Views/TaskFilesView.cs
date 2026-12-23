@@ -43,10 +43,11 @@ internal static class TaskFilesView
         if (m.CanAddTaskFiles(it))
         {
             Button? add = null;
-            add = AddRow(TaskFiles.AddText, () => OpenMenu(add!, paths => m.AttachToTask(it, paths)));
+            add = AddRow(TaskFiles.AddText, () => OpenMenu(add!, paths => m.AttachToTask(it, paths), m, TrayModel.TaskFileKey(it)));
             stack.Children.Add(add);
         }
-        var note = Ui.Text(TaskFiles.Note, 12.5, fg: "Z.Muted", wrap: true);
+        // v1.8: with Drive, the note says where new files go (a private task's PC files stay on the PC).
+        var note = Ui.Text(m.DriveAware ? DriveFiles.TaskPanelNote(m.Status?.CompanyName, it.Own) : TaskFiles.Note, 12.5, fg: "Z.Muted", wrap: true);
         note.Margin = new Thickness(0, 8, 0, 0);
         stack.Children.Add(note);
         AutomationProperties.SetName(stack, TaskFiles.SectionLabel(files.Count + uploads.Count));
@@ -83,7 +84,7 @@ internal static class TaskFilesView
         }
         var line = stateLine ?? (download is { Busy: true }
             ? download.State == Core.Chat.FileState.Waiting ? TaskFiles.OpensWhileText(f.FirstName()) : "Downloading…"
-            : TaskFiles.Meta(f));
+            : m.DriveTaskMeta(f) ?? TaskFiles.Meta(f)); // v1.8: "245 KB · Opens anywhere"
         var lineText = Ui.Text(line, 12, fg: stateLine is not null && !gone ? "Z.WarnInk" : "Z.Muted", trim: true);
         lineText.ToolTip = line;
         texts.Children.Add(lineText);
@@ -189,9 +190,24 @@ internal static class TaskFilesView
     }
 
     /// <summary>The task attach menu (Document · Photos), each the Windows picker with multi-select.</summary>
-    public static void OpenMenu(UIElement at, Func<IReadOnlyList<string>, bool> take)
+    /// <remarks>v1.8: with Drive connected and a <paramref name="driveTarget"/>, "From Drive" too (no videos on a task).</remarks>
+    public static void OpenMenu(UIElement at, Func<IReadOnlyList<string>, bool> take, TrayModel? m = null, string? driveTarget = null)
     {
         var menu = new ContextMenu { PlacementTarget = at, Placement = PlacementMode.Bottom };
+        MenuItem? pendingDrive = null;
+        if (m is { DriveConnected: true } dm && driveTarget is not null && at is FrameworkElement host)
+        {
+            var drive = new MenuItem { Header = DriveFiles.FromDrive, Icon = Ui.Glyph(DriveViews.IcoDrive, 16, "Z.Ink2", 1.8) };
+            drive.Click += (_, _) =>
+            {
+                if (dm.OpenDrivePicker(driveTarget, forTask: true))
+                {
+                    DriveViews.ShowPicker(host, dm);
+                }
+            };
+            AutomationProperties.SetName(drive, DriveFiles.FromDrive);
+            pendingDrive = drive;
+        }
         foreach (var (label, photos, icon) in Choices)
         {
             var item = new MenuItem { Header = label, Icon = Ui.Glyph(icon, 16, "Z.Ink2", 2) };
@@ -209,7 +225,33 @@ internal static class TaskFilesView
             AutomationProperties.SetName(item, label);
             menu.Items.Add(item);
         }
+        if (pendingDrive is not null)
+        {
+            menu.Items.Add(pendingDrive); // Document · Photos · From Drive (board taskDrive)
+        }
         menu.IsOpen = true;
+    }
+
+    /// <summary>A Drive file picked on the add sheet: tile, name, "412 KB · On Drive · opens anywhere", ✕.</summary>
+    private static FrameworkElement SheetDriveRow(TrayModel m, DriveSearchResult d)
+    {
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var tile = Ui.Tile(FileCard.IconData(ChatFiles.IconKind(d.File.Name)), 36, "Z.OrangeTint", "Z.OrangeInk", 9, 18);
+        tile.Margin = new Thickness(0, 0, 10, 0);
+        grid.Children.Add(tile);
+        var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        texts.Children.Add(Ui.Text(d.File.Name, 13.5, FontWeights.SemiBold, "Z.Ink", trim: true));
+        texts.Children.Add(Ui.Text(ChatFiles.FormatSize(d.File.Size) + " · " + DriveFiles.OnDriveText, 12, fg: "Z.Muted"));
+        Grid.SetColumn(texts, 1);
+        grid.Children.Add(texts);
+        var x = Tv.Icon(Tv.IcoX, () => m.RemoveSheetDrive(d.File.Id), TaskFiles.RemoveText + " " + d.File.Name, "Transparent", 11, "Z.Ink2", 2.4);
+        x.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(x, 2);
+        grid.Children.Add(x);
+        return Card(grid);
     }
 
     /// <summary>The card's paperclip and count ("3 files"), or null when the task has none.</summary>
@@ -255,7 +297,7 @@ internal static class TaskFilesView
             grid.Children.Add(tile);
             var texts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             texts.Children.Add(Ui.Text(name, 13.5, FontWeights.SemiBold, "Z.Ink", trim: true));
-            texts.Children.Add(Ui.Text(ChatFiles.FormatSize(size), 12, fg: "Z.Muted"));
+            texts.Children.Add(Ui.Text(ChatFiles.FormatSize(size) + (m.DriveAware ? " · " + DriveFiles.StaysOnPc : ""), 12, fg: "Z.Muted"));
             Grid.SetColumn(texts, 1);
             grid.Children.Add(texts);
             var x = Tv.Icon(Tv.IcoX, () => m.RemoveSheetFile(path), TaskFiles.RemoveText + " " + name, "Transparent", 11, "Z.Ink2", 2.4);
@@ -265,9 +307,14 @@ internal static class TaskFilesView
             stack.Children.Add(Card(grid));
         }
         Button? add = null;
-        add = AddRow(m.Form.FileList.Count > 0 ? "Add more files" : TaskFiles.AddFilesText, () => OpenMenu(add!, paths => m.AddSheetFiles(paths)));
+        foreach (var d in m.Form.DriveList)
+        {
+            stack.Children.Add(SheetDriveRow(m, d)); // v1.8: picked "From Drive"
+        }
+        add = AddRow(m.Form.FileList.Count + m.Form.DriveList.Count > 0 ? DriveFiles.AddMoreFiles : TaskFiles.AddFilesText,
+            () => OpenMenu(add!, paths => m.AddSheetFiles(paths), m, TrayModel.SheetTarget));
         stack.Children.Add(add);
-        var note = Ui.Text(TaskFiles.SheetNote, 12, fg: "Z.Muted", wrap: true);
+        var note = Ui.Text(m.DriveAware ? DriveFiles.AddSheetNote : TaskFiles.SheetNote, 12, fg: "Z.Muted", wrap: true);
         note.Margin = new Thickness(0, 6, 0, 0);
         stack.Children.Add(note);
         return stack;

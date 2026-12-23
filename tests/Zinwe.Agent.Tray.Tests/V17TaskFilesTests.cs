@@ -172,7 +172,7 @@ public sealed class V17TaskFilesTests : IDisposable
     }
 
     [Fact]
-    public void Older_backends_and_services_show_no_files_and_a_finished_task_takes_no_more()
+    public void Older_backends_and_services_show_no_files_and_a_finished_task_still_takes_files()
     {
         OnSta(model =>
         {
@@ -194,9 +194,9 @@ public sealed class V17TaskFilesTests : IDisposable
             Seed(model, [Task5([Doc(1)], status: "approved")]);
             var it = model.ItemByRemote(5)!;
             Assert.True(model.TaskFilesShown(it));
-            Assert.False(model.CanAddTaskFiles(it));
+            Assert.True(model.CanAddTaskFiles(it)); // L80(1): files may be added to a done task
             var texts = Texts(Laid(TaskFilesView.Section(it, model))).Select(t => t.Text).ToList();
-            Assert.DoesNotContain(TaskFiles.AddText, texts);
+            Assert.Contains(TaskFiles.AddText, texts);
         });
     }
 

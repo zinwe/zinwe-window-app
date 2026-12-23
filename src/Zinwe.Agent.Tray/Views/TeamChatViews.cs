@@ -909,9 +909,35 @@ public sealed class TeamThreadView : UserControl
         _mic.Refresh();
     }
 
-    /// <summary>v1.5 · Send with files in the open thread's send tray: they go, the typed text as the caption.</summary>
-    private static bool TrySendFile(TrayModel m, string text) =>
-        m.TeamEditing is null && m.ChatOpen is { } key && m.Attached(key).Count > 0 && m.ThreadPosting.CanPost && m.SendFiles(key, text);
+    /// <summary>
+    /// v1.5 · Send with files in the open thread's send tray: they go, the typed text as the caption. v1.8: <c>/drive</c>
+    /// opens the Drive list instead; a rule "Ask each time" opens the ask sheet first (Cancel puts the caption back).
+    /// </summary>
+    private bool TrySendFile(TrayModel m, string text)
+    {
+        if (m.TeamEditing is not null || !m.ThreadPosting.CanPost)
+        {
+            return false;
+        }
+        if (DriveViews.TryCommand(this, m, m.ChatOpen, text))
+        {
+            return true;
+        }
+        if (m.ChatOpen is not { } key || m.Attached(key).Count == 0)
+        {
+            return false;
+        }
+        if (m.SendFiles(key, text))
+        {
+            return true;
+        }
+        if (m.DriveAsking is null)
+        {
+            return false;
+        }
+        DriveViews.ShowAsk(this, m, () => { }, () => _input.Text = text);
+        return true;
+    }
 
     private void BuildReport(TrayModel m)
     {

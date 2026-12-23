@@ -40,8 +40,12 @@ public sealed record Snack(string Text, IReadOnlyList<(string Label, Action Run)
 /// <param name="Details">v1.7: the sheet's Details (≤ 1000).</param>
 /// <param name="Source">v1.7: Make task's chat line (null for Add).</param>
 public sealed record NewTaskForm(string Title = "", string Due = "today", DateOnly? Date = null, IReadOnlyList<string>? Steps = null, int? EditId = null,
-    TimeOnly? Time = null, bool High = false, string Details = "", MakeTaskSource? Source = null, IReadOnlyList<string>? Files = null)
+    TimeOnly? Time = null, bool High = false, string Details = "", MakeTaskSource? Source = null, IReadOnlyList<string>? Files = null,
+    IReadOnlyList<Core.Chat.DriveSearchResult>? DriveRefs = null)
 {
+    /// <summary>v1.8 · FILE-05: Drive files picked "From Drive" to put on the task when it is saved (they open anywhere).</summary>
+    public IReadOnlyList<Core.Chat.DriveSearchResult> DriveList => DriveRefs ?? [];
+
     public IReadOnlyList<string> StepList => Steps ?? [];
 
     /// <summary>v1.7 · TASK-07: files from this PC to put on the task when it is saved (paths).</summary>
@@ -1895,7 +1899,7 @@ public sealed partial class TrayModel : IDisposable
             {
                 SaveOwn(OwnTodos.AfterEdit(old, edited, TodoSharingOn, _todos?.MemberId));
             }
-            QueueSheetFiles(TaskList.FirstOrDefault(t => t.Id == id) ?? old, f.FileList); // v1.7 · TASK-07
+            QueueSheetFiles(TaskList.FirstOrDefault(t => t.Id == id) ?? old, f.FileList, f.DriveList); // v1.7 · TASK-07, v1.8 Drive
             OpenCard = id;
             Sheet = Sheet.None;
             ShowSnack("Saved: " + title, [("OK", CloseSnack)]);
@@ -1910,7 +1914,7 @@ public sealed partial class TrayModel : IDisposable
         };
         var saved = TodoSharingOn ? OwnTodos.Share(added, _todos?.MemberId) : added;
         SaveOwn(saved);
-        QueueSheetFiles(saved, f.FileList); // v1.7 · TASK-07: they wait for the task's server id
+        QueueSheetFiles(saved, f.FileList, f.DriveList); // v1.7 · TASK-07: they wait for the task's server id (v1.8: Drive files too)
         if (!TaskBoard.InView(added, View, Now, null, Filter))
         {
             View = TaskBoard.ViewFor(added, Now); // show where it landed

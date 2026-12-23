@@ -122,14 +122,27 @@ internal static class FileCard
             caution.Margin = new Thickness(0, 8, 0, 0);
             stack.Children.Add(caution);
         }
+        // v1.8 (FILE-04): where the file is (On Drive · opens anywhere, Uploading to Drive 42%, …); null = v1.7's card.
+        var driveLine = own || !f.IsLegacy ? DriveViews.CardLine(m, f, mine, senderFirst, m.ChatOpen) : null;
         if (own)
         {
-            var kept = Ui.Text(ChatFiles.OwnFileText, 12, fg: "Z.Muted", wrap: true);
-            kept.Margin = new Thickness(0, 8, 0, 0);
-            stack.Children.Add(kept);
+            if (driveLine is not null)
+            {
+                stack.Children.Add(driveLine);
+            }
+            else
+            {
+                var kept = Ui.Text(ChatFiles.OwnFileText, 12, fg: "Z.Muted", wrap: true);
+                kept.Margin = new Thickness(0, 8, 0, 0);
+                stack.Children.Add(kept);
+            }
         }
         else
         {
+            if (driveLine is not null)
+            {
+                stack.Children.Add(driveLine);
+            }
             stack.Children.Add(Actions(m, f, first, mine, state, downloaded));
         }
         AutomationProperties.SetName(stack, $"File {f.Name}, {ChatFiles.FormatSize(f.Size)}."
@@ -583,6 +596,10 @@ internal static class FileCard
             item.Click += (_, _) => PickFor(host, m, key, media);
             AutomationProperties.SetName(item, label);
             menu.Items.Add(item);
+        }
+        if (host is FrameworkElement fe)
+        {
+            DriveViews.AddToMenu(menu, fe, m, key); // v1.8: "From this PC" · … · "From Drive"
         }
         return menu;
     }
