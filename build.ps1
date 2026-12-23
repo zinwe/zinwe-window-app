@@ -20,7 +20,7 @@
   candidate, and a release must say which server (dev or prod) it is for.
 
 .PARAMETER CertThumbprint
-  Authenticode-signs our own binaries (Zinwe.*.exe / Zinwe.*.dll, before they go into the MSI) and then the
+  Authenticode-signs our own binaries (Zinwe.*.exe / Zinwe.*.dll and the unsigned Concentus.dll, before they go into the MSI) and then the
   MSI, with the code-signing certificate that has this thumbprint in Cert:\CurrentUser\My or
   Cert:\LocalMachine\My. Dev builds use the self-signed "Zinwe Dev (SKYTECHNO)" certificate (only trusted on
   PCs where its .cer was imported); release builds use the purchased certificate. Omitted = unsigned.
@@ -120,8 +120,10 @@ Invoke-Step "Publish tray" {
 
 if ($signingCert) {
     Write-Host "==> Sign binaries" -ForegroundColor Cyan
-    # Only our own assemblies; third-party / runtime files keep their vendors' signatures.
-    Invoke-Sign (Get-ChildItem $publish -Recurse -Include "Zinwe.*.exe", "Zinwe.*.dll" | ForEach-Object FullName)
+    # Only our own assemblies; third-party / runtime files keep their vendors' signatures. L80(2): Concentus.dll (the
+    # Opus codec for voice notes, BSD-3, shipped unsigned by its author) is signed with ours too, so publisher-based
+    # AppLocker / WDAC rules don't block voice notes.
+    Invoke-Sign (Get-ChildItem $publish -Recurse -Include "Zinwe.*.exe", "Zinwe.*.dll", "Concentus.dll" | ForEach-Object FullName)
 }
 
 if (-not $SkipInstaller) {

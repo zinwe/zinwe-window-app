@@ -37,7 +37,7 @@ public sealed class LinkPreviewStoreTests
 
     private static async Task Settle(LinkPreviewStore store, Func<bool> done)
     {
-        for (var i = 0; i < 200 && !done(); i++)
+        for (var i = 0; i < 1000 && !done(); i++) // up to 5 s: a busy PC is slow, never wrong
         {
             await Task.Delay(5);
         }
@@ -69,8 +69,7 @@ public sealed class LinkPreviewStoreTests
         store.Changed += () => changed++;
         store.Lookup("https://a.io/x");
         _asks["https://a.io/x"].SetResult(new LinkPreviewReply(true, "https://a.io/x"));
-        await Settle(store, () => store.Asked == 1 && _asks["https://a.io/x"].Task.IsCompleted);
-        await Task.Delay(20);
+        await Settle(store, () => store.Asked == 1 && store.InFlight == 0);
         Assert.Null(store.Lookup("https://a.io/x"));
         Assert.Single(_asked);
         Assert.Equal(0, changed);
@@ -118,8 +117,9 @@ public sealed class LinkPreviewStoreTests
         store.Lookup("https://a.io/2");
         _asks["https://a.io/1"].SetResult(new LinkPreviewReply(true, "https://a.io/1", null, Later: true)); // backend offline
         _asks["https://a.io/2"].SetResult(null); // no service
-        await Settle(store, () => _asks.Values.All(a => a.Task.IsCompleted) && store.Asked == 2);
-        await Task.Delay(20);
+        // L80(7): wait until both answers are taken in (in flight back to 0, under the store's lock), not a fixed delay:
+        // on a busy PC the 20 ms wait raced the answering thread.
+        await Settle(store, () => store.Asked == 2 && store.InFlight == 0);
         store.Lookup("https://a.io/1");
         store.Lookup("https://a.io/2");
         Assert.Equal(2, _asked.Count); // not yet

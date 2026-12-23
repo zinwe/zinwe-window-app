@@ -185,8 +185,9 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
 
     private static string Worst(int i) => $"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000} @Priya";
 
-    [Fact]
-    public void A_500_line_team_thread_opens_in_under_a_second_and_shows_earlier_lines_on_ask()
+    [TimingFact]
+    [Trait("Category", Timing.Category)]
+    public void A_500_line_team_thread_opens_in_under_a_second()
     {
         OnSta(model =>
         {
@@ -204,7 +205,16 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
             var best = Enumerable.Range(0, 3).Min(_ => Time());
             output.WriteLine($"500-line team thread, a link, a number and an @Name on every line: {best} ms (best of 3)");
             Assert.True(best < 1000, $"{best} ms (L31: under 1 s)");
+        });
+    }
 
+    [Fact]
+    public void A_500_line_team_thread_draws_its_newest_lines_and_shows_earlier_lines_on_ask()
+    {
+        OnSta(model =>
+        {
+            Seed(model, Enumerable.Range(0, 500).Select(i => Msg(i + 1, Worst(i), mine: i % 3 == 0)).ToList());
+            model.OpenConv("conv:7");
             var thread = new TeamThreadView { Model = model, Width = 380, Height = 640 };
             thread.Render();
             Assert.Equal(500 - ThreadWindow.Lines, thread.DrawnFrom);
@@ -219,8 +229,9 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
         });
     }
 
-    [Fact]
-    public void A_500_line_admin_chat_opens_in_under_a_second_and_a_quote_far_back_still_jumps()
+    [TimingFact]
+    [Trait("Category", Timing.Category)]
+    public void A_500_line_admin_chat_opens_in_under_a_second()
     {
         var store = Notes(Enumerable.Range(0, 500).Select(i => $"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}").ToList());
         OnSta(model =>
@@ -238,7 +249,16 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
             var best = Enumerable.Range(0, 3).Min(_ => Time());
             output.WriteLine($"500-line admin chat, a link and a number on every line: {best} ms (best of 3)");
             Assert.True(best < 1000, $"{best} ms (L31: under 1 s)");
+        }, store);
+    }
 
+    [Fact]
+    public void A_500_line_admin_chat_draws_its_newest_lines_and_a_quote_far_back_still_jumps()
+    {
+        var store = Notes(Enumerable.Range(0, 500).Select(i => $"Line {i}: see https://zinwe.io/{i} or call 98204 1{i:0000}").ToList());
+        OnSta(model =>
+        {
+            Seed(model, []);
             var chat = new ChatView { Model = model, Width = 380, Height = 640 };
             chat.Render();
             var rows = model.Thread.Count;
@@ -407,7 +427,10 @@ public sealed class V17SmartBubbleTests(ITestOutputHelper output) : IDisposable
             Layout(thread);
             output.WriteLine($"Fully opened {total}-line thread, another thread's card came in: {watch.ElapsedMilliseconds} ms");
             Assert.Equal(builds, thread.Builds);
-            Assert.True(watch.ElapsedMilliseconds < 300, $"{watch.ElapsedMilliseconds} ms");
+            if (Timing.On)
+            {
+                Assert.True(watch.ElapsedMilliseconds < 300, $"{watch.ElapsedMilliseconds} ms"); // a wall-clock limit: quiet PC only (L80)
+            }
 
             // Not at the bottom: the reader's earlier lines stay.
             thread.Render();

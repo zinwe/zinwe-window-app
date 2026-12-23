@@ -246,16 +246,27 @@ public sealed class SmartBubblesTests
     public void Real_addresses_are_still_found(string line, string address) =>
         Assert.Equal(address, Assert.Single(SmartBubbles.Of(line).Segs, s => s.Kind == BubbleSegKind.Address).Text);
 
+    private static readonly string[] StreetLikeLines =
+    [
+        string.Concat(Enumerable.Repeat("1 A St ", 300)), // ~2000 characters, a street match every 7
+        string.Concat(Enumerable.Repeat("1 st ", 400)),
+        string.Concat(Enumerable.Repeat("1 A St, B, ", 200)),
+    ];
+
     [Fact]
+    public void A_very_long_line_of_street_like_words_keeps_all_its_words()
+    {
+        foreach (var line in StreetLikeLines)
+        {
+            Assert.Equal(line, Words(SmartBubbles.Of(line)));
+        }
+    }
+
+    [TimingFact]
+    [Trait("Category", Timing.Category)]
     public void A_very_long_line_of_street_like_words_is_read_quickly()
     {
-        var lines = new[]
-        {
-            string.Concat(Enumerable.Repeat("1 A St ", 300)), // ~2000 characters, a street match every 7
-            string.Concat(Enumerable.Repeat("1 st ", 400)),
-            string.Concat(Enumerable.Repeat("1 A St, B, ", 200)),
-        };
-        foreach (var line in lines)
+        foreach (var line in StreetLikeLines)
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             for (var i = 0; i < 20; i++)
@@ -263,7 +274,6 @@ public sealed class SmartBubblesTests
                 SmartBubbles.FindAddress(line + i); // a new line each time: no cache
             }
             Assert.True(watch.ElapsedMilliseconds < 500, $"{watch.ElapsedMilliseconds} ms for 20 long lines");
-            Assert.Equal(line, Words(SmartBubbles.Of(line)));
         }
     }
 

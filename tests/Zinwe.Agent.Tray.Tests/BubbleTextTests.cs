@@ -263,10 +263,8 @@ public sealed class BubbleTextTests(ITestOutputHelper output)
             Assert.True(differ <= old.Px.Length / 4 / 100, $"{when}: {differ} pixels differ"); // same words in the same places
     }
 
-    /// <summary>ZINWE_TIMING_ABSOLUTE=1: also hold the 500-line test to its wall-clock limits (only on a quiet PC).</summary>
-    internal static bool AbsoluteTiming => Environment.GetEnvironmentVariable("ZINWE_TIMING_ABSOLUTE") == "1";
-
-    [Fact]
+    [TimingFact]
+    [Trait("Category", Timing.Category)]
     public void A_500_line_thread_builds_quickly()
     {
         OnSta(() =>
@@ -308,13 +306,9 @@ public sealed class BubbleTextTests(ITestOutputHelper output)
             Assert.True(links < beforeLinks * 2 + 250, $"admin with links {links} ms vs TextBlock {beforeLinks} ms");
             Assert.True(worst < beforeLinks * 4 + 500, $"worst case {worst} ms vs {beforeLinks} ms"); // no worse than today's figure
             // Spec W1's wall-clock limit (a 500-line thread opens in under 1 s on the dev PC; the worst case is accepted at
-            // 1.4 s, DECISIONS L31) depends on how busy the PC is, so build.ps1 must not fail on it: opt in on a quiet PC
-            // with ZINWE_TIMING_ABSOLUTE=1.
-            if (AbsoluteTiming)
-            {
-                Assert.True(plain < 1000 && links < 1000, $"team {plain} ms, admin with links {links} ms (spec: under 1 s)");
-                Assert.True(worst < 1400, $"worst case {worst} ms (DECISIONS L31: 1.4 s)");
-            }
+            // 1.4 s, DECISIONS L31). A Timing test (L80): it runs apart, on a quiet PC.
+            Assert.True(plain < 1000 && links < 1000, $"team {plain} ms, admin with links {links} ms (spec: under 1 s)");
+            Assert.True(worst < 1400, $"worst case {worst} ms (DECISIONS L31: 1.4 s)");
         });
     }
 

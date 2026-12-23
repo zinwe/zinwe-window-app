@@ -49,6 +49,18 @@ public sealed class LinkPreviewStore
     /// <summary>Asks the service has been sent (tests).</summary>
     public int Asked { get; private set; }
 
+    /// <summary>Asks sent and not answered yet (tests: an answer is fully taken in once this is back to 0).</summary>
+    public int InFlight
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _inFlight;
+            }
+        }
+    }
+
     /// <summary>Cards came in and the asks in hand are done.</summary>
     public event Action? Changed;
 

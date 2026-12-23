@@ -37,4 +37,13 @@ public sealed class BuildDefaultsTests
         Assert.True(version >= new Version(1, 1, 2), $"Directory.Build.props says {version}");
         Assert.Equal(version.ToString(3), AgentInfo.Version); // the binaries carry it
     }
+
+    [Fact]
+    public void A_signed_build_signs_our_binaries_and_the_unsigned_concentus_codec_only()
+    {
+        // L80(2): Concentus.dll ships unsigned; publisher-based AppLocker / WDAC rules would block voice notes without ours.
+        var sign = File.ReadAllLines(Path.Combine(RepoRoot(), "build.ps1")).Single(l => l.TrimStart().StartsWith("Invoke-Sign (Get-ChildItem $publish", StringComparison.Ordinal));
+        Assert.Contains("\"Zinwe.*.exe\", \"Zinwe.*.dll\", \"Concentus.dll\"", sign, StringComparison.Ordinal);
+        Assert.DoesNotContain("*.dll\", \"*", sign, StringComparison.Ordinal);
+    }
 }
