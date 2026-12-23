@@ -47,8 +47,37 @@ public sealed record ChatFile(
     bool? Available = null,
     string? State = null,
     DateTimeOffset? CreatedAt = null,
-    string? Sha256 = null)
+    string? Sha256 = null,
+    string? Store = null,
+    string? DriveState = null,
+    string? Opens = null,
+    DateTimeOffset? StateAt = null,
+    string? StoppedBy = null)
 {
+    // v1.8 (FILE-05, v18 §3.7.5): where the bytes are and how the card reads. Null from a 1.7 backend (= the PC).
+    public const string StorePc = "pc";
+    public const string StoreDrive = "drive";
+
+    public const string DriveUploading = "uploading";
+    public const string DriveReady = "ready";
+    public const string DriveFailed = "failed";
+    public const string DriveMissing = "missing";
+    public const string DriveOff = "off";
+    public const string DriveRequested = "requested";
+
+    public const string OpensAnywhere = "anywhere";
+    public const string OpensHolderOnline = "holder_online";
+    public const string OpensNo = "no";
+
+    /// <summary>The file's bytes live in the company's Google Drive.</summary>
+    [JsonIgnore]
+    public bool OnDrive => string.Equals(Store, StoreDrive, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A Drive copy is ready: it opens on any device, even with the sender's PC off.</summary>
+    [JsonIgnore]
+    public bool OpensAnywhereNow => string.Equals(Opens, OpensAnywhere, StringComparison.OrdinalIgnoreCase)
+        || (OnDrive && string.Equals(DriveState, DriveReady, StringComparison.OrdinalIgnoreCase));
+
     public const string ImageKind = "image";
     public const string VideoKind = "video";
     public const string AudioKind = "audio";
@@ -114,9 +143,14 @@ public sealed record ChatFile(
 /// <param name="MaxBytes">The plan's own limit (Free 1 GB, Startups 2 GB, Teams 3 GB, Businesses 5 GB).</param>
 /// <param name="Relay">The service got a serve ticket: a round-2 backend. Round 1 (server copies) can't take a file from this
 /// app any more, so the attach button stays hidden there; its files still download.</param>
+/// <param name="Drive">v1.8: the company's Drive rules (the "drive" block). Null = a 1.7 backend: files stay on the PC, as in v1.7.</param>
 public sealed record ChatFilesInfo(bool Allowed = false, long MaxBytes = ChatFiles.DefaultMaxBytes, int KeepDays = ChatFiles.KeepDays,
-    bool Relay = false)
+    bool Relay = false, DriveRules? Drive = null)
 {
+    /// <summary>v1.8: this backend stores files in Google Drive (a "drive" block came, connected or not).</summary>
+    [JsonIgnore]
+    public bool DriveAware => Drive is not null;
+
     /// <summary>The attach button shows.</summary>
     [JsonIgnore]
     public bool CanSend => Allowed && Relay;
@@ -139,6 +173,15 @@ public sealed record FileAsk(string Action, string Id, string? Name = null, long
     public const string Preview = "preview";
     public const string Cancel = "cancel";
     public const string Stop = "stop";
+
+    // v1.8 (FILE-05): the Drive upload of one of the member's own files: cancel it (the file isn't sent), try again after
+    // a failure, or keep it on this PC (the upload is dropped; the PC keeps serving it).
+    public const string DriveCancel = "drive_cancel";
+    public const string DriveRetry = "drive_retry";
+    public const string DriveKeep = "drive_keep";
+
+    /// <summary>v1.8: search the files the member may reuse from Drive (<see cref="Name"/> = the words, <see cref="Folder"/> = the kind; no id).</summary>
+    public const string Search = "search";
 }
 
 /// <summary>
@@ -185,7 +228,15 @@ public sealed record ChatFilesReply(
     IReadOnlyList<FileState>? Downloads = null,
     IReadOnlyList<FileState>? Previews = null,
     int Version = 0,
-    IReadOnlyList<SharedFile>? Shared = null);
+    IReadOnlyList<SharedFile>? Shared = null,
+    IReadOnlyList<DriveUploadState>? Uploads = null,
+    DriveSearchReply? Search = null);
+
+/// <summary>
+/// v1.8 · the last Drive search the tray asked for: its words and kind, and the rows (null while it runs). <see cref="Failed"/>
+/// = it couldn't run (offline): the picker says so and keeps its old rows.
+/// </summary>
+public sealed record DriveSearchReply(string Query, string Kind, IReadOnlyList<DriveSearchResult>? Results = null, bool Failed = false);
 
 /// <summary>The v1.5 rules and words for files in chat, shared by the service and the tray.</summary>
 public static class ChatFiles
@@ -650,8 +701,17 @@ public static class ChatFiles
             Bool(e, "available"),
             Text(e, "state") is { Length: > 0 } state ? state.ToLowerInvariant() : null,
             Time(e, "created_at"),
-            NormalHash(Text(e, "sha256")));
+            NormalHash(Text(e, "sha256")),
+            Word(Text(e, "store")),
+            e.TryGetProperty("drive", out var drive) && drive.ValueKind == JsonValueKind.Object ? Word(Text(drive, "state")) : null,
+            Word(Text(e, "opens")),
+            Time(e, "state_at"),
+            Word(Text(e, "stopped_by")));
     }
+
+    /// <summary>A short lower-case word from the server (store, opens, a Drive state), or null for none or an odd one.</summary>
+    private static string? Word(string? value) =>
+        value is { Length: > 0 and <= 32 } w && w.All(c => char.IsAsciiLetter(c) || c == '_') ? w.ToLowerInvariant() : null;
 
     /// <summary><c>{"allowed", "max_bytes", "keep_days"}</c>; null when the body isn't that object.</summary>
     public static ChatFilesInfo? InfoFromJson(string json)
@@ -667,7 +727,8 @@ public static class ChatFiles
             var max = Number(e, "max_bytes") ?? Number(e, "file_max_bytes") ?? (Number(e, "file_max_mb") is { } mb ? mb * 1024 * 1024 : null);
             var days = Number(e, "keep_days") ?? Number(e, "file_keep_days") ?? KeepDays;
             return new ChatFilesInfo(Bool(e, "allowed") ?? Bool(e, "allow_files") ?? false,
-                max is { } m and >= 1024 and <= 1024L * 1024 * 1024 * 1024 ? m : DefaultMaxBytes, (int)Math.Clamp(days, 1, 3650));
+                max is { } m and >= 1024 and <= 1024L * 1024 * 1024 * 1024 ? m : DefaultMaxBytes, (int)Math.Clamp(days, 1, 3650),
+                Drive: e.TryGetProperty("drive", out var drive) ? DriveRules.FromJson(drive) : null);
         }
         catch (JsonException)
         {
@@ -989,6 +1050,28 @@ public sealed class ChatFileConverter : JsonConverter<ChatFile?>
         if (value.Sha256 is not null)
         {
             writer.WriteString("sha256", value.Sha256);
+        }
+        if (value.Store is not null)
+        {
+            writer.WriteString("store", value.Store);
+        }
+        if (value.DriveState is not null)
+        {
+            writer.WriteStartObject("drive");
+            writer.WriteString("state", value.DriveState);
+            writer.WriteEndObject();
+        }
+        if (value.Opens is not null)
+        {
+            writer.WriteString("opens", value.Opens);
+        }
+        if (value.StateAt is { } stateAt)
+        {
+            writer.WriteString("state_at", stateAt);
+        }
+        if (value.StoppedBy is not null)
+        {
+            writer.WriteString("stopped_by", value.StoppedBy);
         }
         writer.WriteEndObject();
     }

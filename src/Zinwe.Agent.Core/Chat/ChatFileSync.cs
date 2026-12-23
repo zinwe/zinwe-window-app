@@ -29,7 +29,7 @@ namespace Zinwe.Agent.Core.Chat;
 /// </list>
 /// Never throws to the caller except on cancellation.
 /// </summary>
-public sealed class ChatFileSync
+public sealed partial class ChatFileSync
 {
     public static readonly TimeSpan InfoEvery = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan InfoRetry = TimeSpan.FromMinutes(1);
@@ -85,7 +85,7 @@ public sealed class ChatFileSync
 
     public ChatFileSync(BackendClient backend, ChatFileTransfer transfer, MessageOutbox outbox, IWidgetFolder widget, IUserFiles user,
         ILogger<ChatFileSync> logger, string? dataDirectory = null, Func<DateTimeOffset>? clock = null,
-        Func<TimeSpan, CancellationToken, Task>? delay = null, string? sharedRoot = null)
+        Func<TimeSpan, CancellationToken, Task>? delay = null, string? sharedRoot = null, ISecretProtector? protector = null)
     {
         _backend = backend;
         _transfer = transfer;
@@ -97,6 +97,7 @@ public sealed class ChatFileSync
         _delay = delay ?? Task.Delay;
         _sharedRoot = sharedRoot ?? SharedCopies.Root;
         Store = new SharedFileStore(dataDirectory);
+        DriveUploads = new DriveUploadStore(dataDirectory, protector);
     }
 
     /// <summary>The files this PC holds.</summary>
@@ -137,7 +138,7 @@ public sealed class ChatFileSync
         {
             lock (_lock)
             {
-                return _starting.Count > 0 || _previewAsks.Count > 0;
+                return _starting.Count > 0 || _previewAsks.Count > 0 || _searchAsk is not null;
             }
         }
     }
@@ -159,6 +160,15 @@ public sealed class ChatFileSync
     /// </summary>
     public ChatFilesReply Ask(FileAsk? ask)
     {
+        if (ask is { Action: FileAsk.Search })
+        {
+            lock (_lock)
+            {
+                AskSearchLocked(ask);
+                PublishLocked();
+            }
+            return Snapshot;
+        }
         if (ask is not null && ChatFiles.IsValidId(ask.Id))
         {
             var id = ask.Id.ToLowerInvariant();
@@ -180,6 +190,9 @@ public sealed class ChatFileSync
                     case FileAsk.Preview when !_previews.ContainsKey(id) && (!ask.Legacy || ask.Size <= ChatFiles.PreviewMaxBytes):
                         _previews[id] = new FileState(id, FileState.Working);
                         _previewAsks.Add(ask);
+                        break;
+                    case FileAsk.DriveCancel or FileAsk.DriveRetry or FileAsk.DriveKeep:
+                        AskDriveLocked(ask);
                         break;
                     case FileAsk.Stop when Store.Get(id) is { } held:
                         Store.Update(held.Id, e => e with { StopAsked = true });
@@ -226,7 +239,12 @@ public sealed class ChatFileSync
                 push.Cancel();
             }
             _adminPosted = false;
+            _cancelledUploads.Clear();
+            _search = null;
+            _searchAsk = null;
+            _uploadCts?.Cancel();
         }
+        DriveUploads.Clear();
         foreach (var d in downloads)
         {
             d.Cts.Cancel();
@@ -379,9 +397,9 @@ public sealed class ChatFileSync
     }
 
     /// <summary>TASK-07 · the registered file goes on the task; a refusal shows the server's sentence on the pending row.</summary>
-    private async Task AttachAsync(string token, OutboxReply item, long taskId, string fileId, CancellationToken ct)
+    private async Task AttachAsync(string token, OutboxReply item, long taskId, string fileId, CancellationToken ct, bool byRef = false)
     {
-        var (outcome, error) = await _backend.AttachTaskFileAsync(token, taskId, fileId, ct);
+        var (outcome, error) = await _backend.AttachTaskFileAsync(token, taskId, fileId, ct, byRef);
         switch (outcome)
         {
             case OwnTaskOutcome.Done:
@@ -503,7 +521,8 @@ public sealed class ChatFileSync
                 return;
             }
         }
-        var fileId = item.FileId;
+        var fileId = item.FileId ?? (item.FileRef is { } r && ChatFiles.IsValidId(r) ? r.ToLowerInvariant() : null);
+        var byRef = item.FileId is null && fileId is not null;
         if (fileId is null)
         {
             if (_info is not { Relay: true } info)
@@ -533,9 +552,18 @@ public sealed class ChatFileSync
                 return;
             }
             var name = ChatFiles.SafeName(item.FileName ?? Path.GetFileName(item.FilePath));
-            var reg = await _backend.RegisterFileAsync(token, new FileRegisterRequest(name, size, item.Mime ?? ChatFiles.MimeOf(name),
+            // v1.8: with the Drive block, the target (and the member's choice for "Ask each time") go with it.
+            var fileTarget = TargetFor(item, taskId);
+            var choice = fileTarget is not null && item.StoreChoice is OutboxReply.StoreDrive or OutboxReply.StorePc ? item.StoreChoice : null;
+            var request = new FileRegisterRequest(name, size, item.Mime ?? ChatFiles.MimeOf(name),
                 item.FilePath!, null, item.ThumbB64, item.Width, item.Height, item.DurationS, item.BatchId,
-                VoiceNote: item.VoiceNote && target is null ? true : null), ct);
+                VoiceNote: item.VoiceNote && target is null ? true : null, Target: fileTarget, StoreChoice: choice);
+            var reg = await _backend.RegisterFileAsync(token, request, ct);
+            if (reg is { Outcome: ChatWriteOutcome.Refused, Code: "store_choice_required" } && fileTarget is not null)
+            {
+                // The rules changed to "Ask each time" after the member picked: it stays on this PC (as in v1.7).
+                reg = await _backend.RegisterFileAsync(token, request with { StoreChoice = OutboxReply.StorePc }, ct);
+            }
             switch (reg.Outcome)
             {
                 case ChatWriteOutcome.Done:
@@ -544,6 +572,7 @@ public sealed class ChatFileSync
                     Store.Add(new SharedEntry(fileId, name, size, item.FilePath!, lastWrite, item.ChatKey, at, item.Copied,
                         UserSid: _user.CurrentUser()));
                     _outbox.Update(item.Id, i => i with { FileId = fileId, UploadedAt = at });
+                    QueueUpload(fileId, name, size, reg.Upload);
                     Wake();
                     break;
                 case ChatWriteOutcome.Off:
@@ -562,7 +591,7 @@ public sealed class ChatFileSync
 
         if (taskId is { } onTask)
         {
-            await AttachAsync(token, item, onTask, fileId, ct);
+            await AttachAsync(token, item, onTask, fileId, ct, byRef);
             return;
         }
 
@@ -572,17 +601,17 @@ public sealed class ChatFileSync
         switch (ChatKeys.Parse(key))
         {
             case ("conv", var convId):
-                result = await _backend.PostConversationFileAsync(token, convId, caption, fileId, ct);
+                result = await _backend.PostConversationFileAsync(token, convId, caption, fileId, ct, byRef);
                 break;
             case ("direct", var memberId):
                 var (started, conv) = await _backend.StartDirectAsync(token, memberId, ct);
                 result = conv is not null
-                    ? await _backend.PostConversationFileAsync(token, conv.Id, caption, fileId, ct)
+                    ? await _backend.PostConversationFileAsync(token, conv.Id, caption, fileId, ct, byRef)
                     : new FilePostResult(started == ChatWriteOutcome.Done ? ChatWriteOutcome.Refused : started);
                 break;
             default:
                 result = key == OutboxReply.AdminKey
-                    ? await _backend.PostAdminFileAsync(token, caption, fileId, ct)
+                    ? await _backend.PostAdminFileAsync(token, caption, fileId, ct, byRef)
                     : new FilePostResult(ChatWriteOutcome.Refused);
                 break;
         }
@@ -969,6 +998,7 @@ public sealed class ChatFileSync
     /// <summary>The fetch loop's round: start each download asked for (on its own task), then fetch the thumbnails in order.</summary>
     public async Task SyncFetchAsync(string deviceToken, CancellationToken ct)
     {
+        await RunSearchAsync(deviceToken, ct);
         List<Download> start;
         lock (_lock)
         {
@@ -1420,7 +1450,7 @@ public sealed class ChatFileSync
     private void PublishLocked()
     {
         var reply = new ChatFilesReply(true, _info, [.. _downloads.Values.Select(d => d.State).OrderBy(s => s.Id, StringComparer.Ordinal)],
-            [.. _previews.Values.OrderBy(s => s.Id, StringComparer.Ordinal)], 0, SharedListing());
+            [.. _previews.Values.OrderBy(s => s.Id, StringComparer.Ordinal)], 0, SharedListing(), UploadListing(), _search);
         var print = JsonSerializer.Serialize(reply, PipeJsonContext.Default.ChatFilesReply);
         var current = Volatile.Read(ref _snapshot);
         var changed = print != _fingerprint;

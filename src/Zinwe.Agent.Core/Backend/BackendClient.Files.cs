@@ -63,12 +63,15 @@ public sealed partial class BackendClient
         }
         if (code is >= 400 and < 500 and not 429)
         {
-            return new FileRegisterResult(ChatWriteOutcome.Refused, Error: await RefusalSentenceAsync(response, ct), Status: code);
+            var (errorCode, detail) = await ReadCodeAsync(response, ct);
+            return new FileRegisterResult(ChatWriteOutcome.Refused,
+                Error: errorCode is null ? await RefusalSentenceAsync(response, ct) : detail, Status: code, Code: errorCode);
         }
         response.EnsureSuccessStatusCode();
-        var registered = ChatFiles.FromJson(await response.Content.ReadAsStringAsync(ct));
+        var body = await response.Content.ReadAsStringAsync(ct);
+        var registered = ChatFiles.FromJson(body);
         return registered is not null && ChatFiles.IsValidId(registered.Id)
-            ? new FileRegisterResult(ChatWriteOutcome.Done, registered, Status: code)
+            ? new FileRegisterResult(ChatWriteOutcome.Done, registered, Status: code, Upload: UploadOf(body))
             : throw new HttpRequestException("The backend returned an unexpected registration reply.");
     }
 
@@ -195,19 +198,23 @@ public sealed partial class BackendClient
     /// POST chat/&lt;id&gt;/messages/ {body: caption, file_id}: the line that carries a registered file in a group or direct
     /// chat. <c>Gone</c> = that conversation was deleted (404).
     /// </summary>
+    /// <remarks>v1.8: <paramref name="fileRef"/> = a Drive file used again (<c>file_ref</c> instead of <c>file_id</c>).</remarks>
     public async Task<FilePostResult> PostConversationFileAsync(string deviceToken, long conversationId, string caption, string fileId,
-        CancellationToken ct)
+        CancellationToken ct, bool fileRef = false)
     {
+        var request = fileRef ? new ChatMessageRequest(caption.Trim(), null, null, fileId) : new ChatMessageRequest(caption.Trim(), null, fileId);
         using var response = await SendAsDeviceAsync(HttpMethod.Post, $"{ChatRoot}{Id(conversationId)}/messages/", deviceToken,
-            JsonBody(new ChatMessageRequest(caption.Trim(), null, fileId), BackendJsonContext.Default.ChatMessageRequest), ct);
+            JsonBody(request, BackendJsonContext.Default.ChatMessageRequest), ct);
         return await FilePostAsync(response, ConversationOutcome(response), ct);
     }
 
     /// <summary>POST messages/ {body: caption, file_id}: the line that carries a registered file in the admin chat.</summary>
-    public async Task<FilePostResult> PostAdminFileAsync(string deviceToken, string caption, string fileId, CancellationToken ct)
+    /// <remarks>v1.8: <paramref name="fileRef"/> = a Drive file used again (<c>file_ref</c> instead of <c>file_id</c>).</remarks>
+    public async Task<FilePostResult> PostAdminFileAsync(string deviceToken, string caption, string fileId, CancellationToken ct, bool fileRef = false)
     {
+        var request = fileRef ? new MemberReplyRequest(caption.Trim(), null, fileId) : new MemberReplyRequest(caption.Trim(), fileId);
         using var response = await SendAsDeviceAsync(HttpMethod.Post, "api/devices/messages/", deviceToken,
-            JsonBody(new MemberReplyRequest(caption.Trim(), fileId), BackendJsonContext.Default.MemberReplyRequest), ct);
+            JsonBody(request, BackendJsonContext.Default.MemberReplyRequest), ct);
         return await FilePostAsync(response, Outcome(response), ct);
     }
 

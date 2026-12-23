@@ -96,11 +96,12 @@ public sealed partial class BackendClient
     /// Done, Refused (with the server's sentence), Off (403/404/405: no task files here) or Gone (the task is gone).
     /// Throws on network errors, 429 and 5xx.
     /// </summary>
+    /// <remarks>v1.8: <paramref name="byRef"/> sends <c>{file_ref}</c> (a Drive file used again) instead.</remarks>
     public async Task<(OwnTaskOutcome Outcome, string? Error)> AttachTaskFileAsync(string deviceToken, long taskId, string fileId,
-        CancellationToken ct)
+        CancellationToken ct, bool byRef = false)
     {
-        var body = new StringContent("{\"file_id\": \"" + JsonEncodedText.Encode(fileId) + "\"}", System.Text.Encoding.UTF8,
-            "application/json");
+        var body = new StringContent("{\"" + (byRef ? "file_ref" : "file_id") + "\": \"" + JsonEncodedText.Encode(fileId) + "\"}",
+            System.Text.Encoding.UTF8, "application/json");
         using var response = await SendAsDeviceAsync(
             HttpMethod.Post, $"{TasksRoot}{taskId.ToString(CultureInfo.InvariantCulture)}/attachments/", deviceToken, body, ct);
         return await AttachAnswerAsync(response, ct);

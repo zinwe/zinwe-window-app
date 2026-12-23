@@ -29,8 +29,18 @@ public sealed record OutboxReply(
     string? TodoId = null, string? ChatKey = null, long? MessageId = null, long? MemberId = null,
     string? FilePath = null, string? FileName = null, long? FileSize = null, string? FileId = null, DateTimeOffset? UploadedAt = null,
     string? Error = null, string? BatchId = null, string? Mime = null, string? ThumbB64 = null, int? Width = null, int? Height = null,
-    double? DurationS = null, bool Copied = false, long? UndoOf = null, bool VoiceNote = false)
+    double? DurationS = null, bool Copied = false, long? UndoOf = null, bool VoiceNote = false, string? StoreChoice = null,
+    string? FileRef = null)
 {
+    /// <summary>
+    /// v1.8 (FILE-05): <see cref="StoreChoice"/> = what the member chose on the ask sheet ("drive" or "pc"), sent only when
+    /// the rule is "Ask each time"; <see cref="FileRef"/> = a Drive file shared before, used again (no path: nothing is
+    /// registered, the line or the task gets <c>file_ref</c>). Written only while a 1.8 service runs (its files info has
+    /// the Drive block).
+    /// </summary>
+    public const string StoreDrive = "drive";
+    public const string StorePc = "pc";
+
     /// <summary>
     /// v1.5 · a file to send in a chat: <see cref="ChatKey"/> ("conv:12", "direct:4", or <see cref="AdminKey"/> for the admin
     /// chat), <see cref="FilePath"/> = where the file stays (round 2: the member's own path, or our copy of a file on a

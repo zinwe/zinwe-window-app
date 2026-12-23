@@ -259,6 +259,38 @@ public sealed class TeamChatSync
         }
     }
 
+    /// <summary>
+    /// v1.8 · G3 (v18 §3.10): <c>chat.message.edited</c> with reason <c>file_state</c>. Only the line's file state changes
+    /// (store, Drive state, opens, state, stopped by), only when its <c>state_at</c> is not older than the held one; the
+    /// line is never marked edited and nothing else of it moves. False when the thread or line isn't cached, or it is older.
+    /// </summary>
+    public bool ApplyFileState(long conversationId, long lineId, ChatFile file)
+    {
+        var key = ChatKeys.Conversation(conversationId);
+        lock (_lock)
+        {
+            if (!_threads.TryGetValue(key, out var thread) || thread.Messages is null
+                || thread.Messages.FirstOrDefault(m => m.Id == lineId) is not { File: { } held } line || line.Deleted)
+            {
+                return false;
+            }
+            var merged = DriveFiles.Merge(held, file);
+            if (ReferenceEquals(merged, held) || merged == held)
+            {
+                return false;
+            }
+            _threads[key] = thread with { Messages = [.. thread.Messages.Select(m => m.Id == lineId ? m with { File = merged } : m)] };
+            PublishLocked();
+            return true;
+        }
+    }
+
+    /// <summary>v1.8 · "group" or "direct" for a conversation in the list (the Drive target of a file sent there); null when unknown.</summary>
+    public string? KindOf(long conversationId) =>
+        Snapshot.Conversations?.FirstOrDefault(c => c.Id == conversationId) is { } c
+            ? (c.IsGroup ? TeamConversation.GroupKind : TeamConversation.DirectKind)
+            : null;
+
     /// <summary>v1.7 · <c>chat.message.deleted</c> always applies (core §3.8).</summary>
     public bool DeleteLine(long conversationId, long lineId)
     {
@@ -577,6 +609,18 @@ public sealed class TeamChatSync
     {
         lock (_lock)
         {
+            if (_threads.TryGetValue(thread.Key, out var held) && held.Messages is { Count: > 0 } heldLines && thread.Messages is { Count: > 0 } lines)
+            {
+                // v1.8 (G3, v18 §3.10): a pull that answered before a newer file state landed never undoes it (state_at rule).
+                var files = heldLines.Where(m => m.File?.StateAt is not null).ToDictionary(m => m.Id, m => m.File);
+                if (files.Count > 0)
+                {
+                    thread = thread with
+                    {
+                        Messages = [.. lines.Select(m => m.File is not null && files.TryGetValue(m.Id, out var f) ? m with { File = DriveFiles.Newer(f, m.File) } : m)],
+                    };
+                }
+            }
             _threads[thread.Key] = thread;
             if (_threads.Count > 12)
             {

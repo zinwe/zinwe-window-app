@@ -16,6 +16,22 @@ public enum PushOutcome
     Refused,
 }
 
+/// <summary>Where a resumable Drive upload is after one PUT (v1.8).</summary>
+public enum DrivePutStatus
+{
+    /// <summary>308: go on from <see cref="DrivePutResult.Next"/>.</summary>
+    Continue,
+    /// <summary>200/201: the Drive file is made (<see cref="DrivePutResult.DriveFileId"/>).</summary>
+    Done,
+    /// <summary>404/410: the session is gone (ran out, or Google cancelled it): ask for a new one.</summary>
+    Expired,
+    /// <summary>Another 4xx: the upload can't go on (<see cref="DrivePutResult.Reason"/>: quota or other).</summary>
+    Failed,
+}
+
+/// <summary>The answer of one Drive PUT.</summary>
+public sealed record DrivePutResult(DrivePutStatus Status, long Next = 0, string? DriveFileId = null, string? Reason = null);
+
 /// <summary>What became of one relay GET.</summary>
 public enum RelayFetchOutcome
 {
@@ -341,6 +357,104 @@ public sealed class ChatFileTransfer
         {
             size = length;
             return true;
+        }
+    }
+    // ---- Google Drive (v1.8, v18 §3.6): the resumable upload, straight from this PC to Google ------------------------
+
+    /// <summary>One PUT of a chunk (or a status query) gives up after this long.</summary>
+    public static readonly TimeSpan DrivePutDeadline = TimeSpan.FromMinutes(5);
+
+    /// <summary>
+    /// <c>PUT &lt;session&gt;</c> with <c>Content-Range: bytes */size</c>: where Google is with this upload. 308 + <c>Range:
+    /// bytes=0-N</c> → go on from N+1 (no Range → from 0); 200/201 → it is done (the Drive file id). Throws on network
+    /// errors, 429 and 5xx.
+    /// </summary>
+    public async Task<DrivePutResult> DriveStatusAsync(Uri session, long size, CancellationToken ct)
+    {
+        using var content = new ByteArrayContent([]);
+        content.Headers.ContentRange = new ContentRangeHeaderValue(size);
+        return await DrivePutAsync(session, content, ct);
+    }
+
+    /// <summary>
+    /// <c>PUT &lt;session&gt;</c> one chunk: <paramref name="data"/> at <paramref name="offset"/> of <paramref name="size"/>.
+    /// The answer says where Google is now (it may have kept less than sent). Throws on network errors, 429 and 5xx.
+    /// </summary>
+    public async Task<DrivePutResult> DriveChunkAsync(Uri session, ReadOnlyMemory<byte> data, long offset, long size, CancellationToken ct)
+    {
+        using var content = new ReadOnlyMemoryContent(data);
+        content.Headers.ContentLength = data.Length;
+        content.Headers.ContentRange = new ContentRangeHeaderValue(offset, offset + data.Length - 1, size);
+        return await DrivePutAsync(session, content, ct);
+    }
+
+    private async Task<DrivePutResult> DrivePutAsync(Uri session, HttpContent content, CancellationToken ct)
+    {
+        if (DriveSession.SessionUri(session.OriginalString) is null)
+        {
+            return new DrivePutResult(DrivePutStatus.Failed, Reason: "other");
+        }
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(DrivePutDeadline);
+        using var message = new HttpRequestMessage(HttpMethod.Put, session) { Content = content };
+        HttpResponseMessage response;
+        try
+        {
+            response = await _http.SendAsync(message, HttpCompletionOption.ResponseContentRead, deadline.Token);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new HttpRequestException("The upload to Drive stalled.");
+        }
+        using (response)
+        {
+            var code = (int)response.StatusCode;
+            if (code == 308)
+            {
+                long next = 0;
+                if (response.Headers.TryGetValues("Range", out var ranges)
+                    && ranges.FirstOrDefault() is { } range && range.StartsWith("bytes=", StringComparison.OrdinalIgnoreCase)
+                    && range.IndexOf('-') is var dash and > 0
+                    && long.TryParse(range.AsSpan(dash + 1), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var last))
+                {
+                    next = last + 1;
+                }
+                return new DrivePutResult(DrivePutStatus.Continue, next);
+            }
+            if (code is 200 or 201)
+            {
+                string? id = null;
+                try
+                {
+                    using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+                    id = doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("id", out var v)
+                        && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+                }
+                catch (JsonException)
+                {
+                    // no id: the caller fails it as "other"
+                }
+                return BackendClient.ValidDriveFileId(id)
+                    ? new DrivePutResult(DrivePutStatus.Done, DriveFileId: id)
+                    : new DrivePutResult(DrivePutStatus.Failed, Reason: "other");
+            }
+            if (code is 404 or 410)
+            {
+                return new DrivePutResult(DrivePutStatus.Expired); // Google forgot the session: ask for a new one
+            }
+            if (code is >= 400 and < 500 and not 429 and not 408)
+            {
+                var body = await response.Content.ReadAsStringAsync(ct);
+                var quota = code == 403 && (body.Contains("quota", StringComparison.OrdinalIgnoreCase)
+                    || body.Contains("storageQuotaExceeded", StringComparison.OrdinalIgnoreCase));
+                return new DrivePutResult(DrivePutStatus.Failed, Reason: quota ? "quota" : "other");
+            }
+            if (code == 408)
+            {
+                throw new HttpRequestException("The upload to Drive timed out.");
+            }
+            response.EnsureSuccessStatusCode();
+            throw new HttpRequestException("Google answered the upload with " + code.ToString(System.Globalization.CultureInfo.InvariantCulture) + ".");
         }
     }
 }

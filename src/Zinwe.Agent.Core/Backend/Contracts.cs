@@ -64,6 +64,8 @@ public sealed record WorkEvent(DateTimeOffset At, string State, string? Reason =
 /// itself stays connected and protected. Sent on every heartbeat of that day; null = the day isn't elsewhere.</param>
 /// <param name="DayCarry">The member's day moved to this PC: what its timer carries on from. Sent on every heartbeat of
 /// that day (the tray takes each one once); null = nothing to carry.</param>
+/// <param name="DriveJobs">v1.8 (v18 §3.9.5): ids of files this PC holds that the server asks it to move to Google Drive
+/// (≤ 20; [] when none or Drive is off). Null = an older backend.</param>
 /// <param name="WebListVersion">Names the set of sites this PC should hold ("" = none). It moves when a new list version
 /// ships, which the policy version doesn't show. Null = an older backend.</param>
 public sealed record HeartbeatResponse(
@@ -82,7 +84,8 @@ public sealed record HeartbeatResponse(
     WorkDayMoved? DayMoved = null,
     WorkDayCarry? DayCarry = null,
     string? WebListVersion = null,
-    WorkRules? WorkRules = null);
+    WorkRules? WorkRules = null,
+    IReadOnlyList<string>? DriveJobs = null);
 
 /// <summary>
 /// v1.4 · the work rules in force for this PC (company ← department ← device), carried on the heartbeat. Null = an older
@@ -507,16 +510,20 @@ public sealed record AvatarPictureRequest(string Kind, string Key);
 
 /// <summary>POST /api/devices/messages/ — the member replies in the thread.</summary>
 /// <param name="FileId">v1.5: the uploaded file this line carries (the body is then its caption and may be blank).</param>
+/// <param name="FileRef">v1.8: a Drive file shared before, used again (v18 §3.8); never with <paramref name="FileId"/>.</param>
 public sealed record MemberReplyRequest(
     string Body,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileRef = null);
 
 /// <summary>v1.4 · POST a line to a group / direct chat (<c>chat/&lt;id&gt;/messages/</c>) or a task chat (<c>tasks/&lt;id&gt;/chat/</c>).</summary>
 /// <param name="FileId">v1.5: the uploaded file this line carries (the body is then its caption and may be blank).</param>
+/// <param name="FileRef">v1.8: a Drive file shared before, used again (v18 §3.8); never with <paramref name="FileId"/>.</param>
 public sealed record ChatMessageRequest(
     string Body,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? ReplyTo = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileId = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? FileRef = null);
 
 /// <summary>
 /// v1.5 · what became of a file line the agent posted: the outcome, the field the backend refused (<c>file_id</c> = the
@@ -525,7 +532,10 @@ public sealed record ChatMessageRequest(
 public sealed record FilePostResult(ChatWriteOutcome Outcome, string? Field = null, string? Error = null);
 
 /// <summary>v1.5 · what became of a registration: the file's record (not on a line yet), or why not.</summary>
-public sealed record FileRegisterResult(ChatWriteOutcome Outcome, Chat.ChatFile? File = null, string? Error = null, int Status = 0);
+/// <param name="Upload">v1.8: the Google session to PUT the bytes to (only to this caller, when the file goes to Drive).</param>
+/// <param name="Code">v1.8: the refusal's code ("store_choice_required", "wrong_target", …), or null.</param>
+public sealed record FileRegisterResult(ChatWriteOutcome Outcome, Chat.ChatFile? File = null, string? Error = null, int Status = 0,
+    Chat.DriveSession? Upload = null, string? Code = null);
 
 /// <summary>
 /// v1.5 round 2 · POST chat/files/: register a file that stays on this PC (JSON, no bytes). <paramref name="LocalRef"/> is
@@ -542,7 +552,24 @@ public sealed record FileRegisterRequest(
     [property: JsonPropertyName("height"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Height = null,
     [property: JsonPropertyName("duration_s"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? DurationS = null,
     [property: JsonPropertyName("batch_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? BatchId = null,
-    [property: JsonPropertyName("voice_note"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? VoiceNote = null);
+    [property: JsonPropertyName("voice_note"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? VoiceNote = null,
+    [property: JsonPropertyName("target"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FileTarget? Target = null,
+    [property: JsonPropertyName("store_choice"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StoreChoice = null);
+
+/// <summary>
+/// v1.8 (v18 §3.6) · where a registered file will go, so the server can apply the Drive rules: <c>{"kind": "group" |
+/// "direct" | "admin" | "task", "id"}</c> (the admin chat's id is null for a member). Sent only to a backend with the
+/// Drive block; without it the registration is v1.7's byte for byte.
+/// </summary>
+public sealed record FileTarget(
+    [property: JsonPropertyName("kind")] string Kind,
+    [property: JsonPropertyName("id")] long? Id);
+
+/// <summary>v1.8 · POST {P}&lt;id&gt;/drive/done/: the Drive file Google made from the upload.</summary>
+public sealed record DriveDoneRequest([property: JsonPropertyName("drive_file_id")] string DriveFileId);
+
+/// <summary>v1.8 · POST {P}&lt;id&gt;/drive/failed/: why the upload stopped: network, quota, cancelled or other.</summary>
+public sealed record DriveFailedRequest([property: JsonPropertyName("reason")] string Reason);
 
 /// <summary>v1.5 round 2 · PATCH chat/files/&lt;id&gt;/ (the holder only): the hash once made, or "gone" (changed, moved or deleted here).</summary>
 public sealed record FilePatchRequest(
@@ -668,4 +695,6 @@ public sealed record EventUploadResponse(int Accepted, int Duplicates);
 [JsonSerializable(typeof(LeaveRequest))]
 [JsonSerializable(typeof(FileRegisterRequest))]
 [JsonSerializable(typeof(FilePatchRequest))]
+[JsonSerializable(typeof(DriveDoneRequest))]
+[JsonSerializable(typeof(DriveFailedRequest))]
 internal sealed partial class BackendJsonContext : JsonSerializerContext;

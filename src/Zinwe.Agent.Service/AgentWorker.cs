@@ -173,6 +173,9 @@ internal sealed partial class AgentWorker(
         // v1.5: files on loops of their own, so an upload never holds up the chat, nor a download an upload.
         var sendLoop = FileLoopAsync(() => files.SendDue, t => files.SyncSendAsync(identity.DeviceToken, t), chatCts.Token);
         var fetchLoop = FileLoopAsync(() => files.FetchDue, t => files.SyncFetchAsync(identity.DeviceToken, t), chatCts.Token);
+        // v1.8 (BE-05): Drive uploads on a loop of their own, one at a time, so a 2 GB upload never holds up sending or fetching.
+        files.SetDevice(identity.DeviceId);
+        var driveLoop = FileLoopAsync(() => files.DriveDue, t => files.SyncDriveAsync(identity.DeviceToken, t), chatCts.Token);
         // v1.5 round 2: while this PC holds shared files, one long-poll on the relay; each job is pushed from the file here.
         var serveLoop = ServeLoopAsync(identity.DeviceToken, chatCts.Token);
         // v1.7 · CHAT-02: the live channel beside them; it only makes the chat loop pull sooner (and slower while it works).
@@ -184,7 +187,7 @@ internal sealed partial class AgentWorker(
         finally
         {
             await chatCts.CancelAsync();
-            foreach (var loop in new[] { chatLoop, sendLoop, fetchLoop, serveLoop, liveLoop })
+            foreach (var loop in new[] { chatLoop, sendLoop, fetchLoop, driveLoop, serveLoop, liveLoop })
             {
                 try
                 {
@@ -410,6 +413,7 @@ internal sealed partial class AgentWorker(
                 state.SetWorkDay(beat.DayMoved, beat.DayCarry); // one work day across PCs: the tray acts on it
                 state.SetWorkRules(beat.WorkRules); // v1.4: the break-limit note on Home (null = an older backend)
                 pictures.OnHeartbeat(beat.Picture); // FR-44: no field = a backend without pictures
+                files.OnDriveJobs(beat.DriveJobs); // v1.8 (v18 §3.9.5): files the owner asked to move to Drive (null = older backend)
 
                 failures = 0;
                 interval = TimeSpan.FromSeconds(Math.Clamp(beat.NextHeartbeatSeconds, 15, 3600));

@@ -144,6 +144,12 @@ builder.Services.AddSingleton(sp =>
     var todos = sp.GetRequiredService<Zinwe.Agent.Core.Tasks.TodoSync>();
     var tasks = sp.GetRequiredService<Zinwe.Agent.Core.Tasks.TaskSync>();
     files.TodoTaskId = todos.ServerIdOf;
+    // v1.8 (FILE-05): a file's Drive target needs its conversation's kind; drive.changed re-reads the rules, and a
+    // file.drive_job for this PC queues the move.
+    files.ConversationKind = sp.GetRequiredService<Zinwe.Agent.Core.Chat.TeamChatSync>().KindOf;
+    var live = sp.GetRequiredService<Zinwe.Agent.Core.Live.LiveDispatcher>();
+    live.DriveChanged = (connected, version) => files.OnDriveChanged(connected, version);
+    live.DriveJob = (fileId, holder) => files.OnDriveJob(fileId, holder);
     files.TaskFilesChanged += () =>
     {
         todos.FilesChanged();

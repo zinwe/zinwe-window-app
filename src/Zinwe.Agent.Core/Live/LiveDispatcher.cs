@@ -62,15 +62,48 @@ public sealed class LiveWakes
 /// </list>
 /// Anything else (<c>task.placed</c>, <c>feed.changed</c>, <c>work.changed</c>, later names) is ignored.
 /// </summary>
+/// <remarks>v1.8 (v18 §3.10): <c>chat.message.edited</c> with reason <c>file_state</c> (G3) moves only the line's file state,
+/// by its <c>state_at</c>; <c>drive.changed</c> calls <see cref="DriveChanged"/> (the files info is read again when the
+/// rules version grows); <c>file.drive_job</c> calls <see cref="DriveJob"/> (the file sync acts only when the holder is this
+/// PC).</remarks>
 public sealed class LiveDispatcher(TeamChatSync chat, LiveWakes wakes, ILogger<LiveDispatcher>? logger = null) : ILiveSink
 {
     private readonly ILogger _logger = logger ?? NullLogger<LiveDispatcher>.Instance;
+
+    /// <summary>v1.8 · <c>drive.changed</c>: (connected, rules_version), either null when the event left it out.</summary>
+    public Action<bool?, long?>? DriveChanged { get; set; }
+
+    /// <summary>v1.8 · <c>file.drive_job</c>: (file_id, holder).</summary>
+    public Action<string, string?>? DriveJob { get; set; }
 
     public void Apply(LiveEvent e)
     {
         var data = e.Data;
         switch (e.Type)
         {
+            case "chat.message.edited" when LiveJson.Text(data, "reason") == "file_state":
+            {
+                // G3: only line.file, only when not older (state_at); never "edited", never a URL followed.
+                var conversation = LiveJson.Long(data, "conversation_id");
+                if (conversation is { } id && !e.Fetch && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("line", out var line)
+                    && LiveJson.Long(line, "id") is { } lineId && line.TryGetProperty("file", out var f) && ChatFiles.FromJson(f) is { } file)
+                {
+                    chat.ApplyFileState(id, lineId, file);
+                }
+                chat.Wake(conversation, TeamChatSync.LineListGap);
+                break;
+            }
+            case "drive.changed":
+                DriveChanged?.Invoke(data.ValueKind == JsonValueKind.Object && data.TryGetProperty("connected", out var c)
+                    && c.ValueKind is JsonValueKind.True or JsonValueKind.False ? c.ValueKind == JsonValueKind.True : null,
+                    LiveJson.Long(data, "rules_version"));
+                return;
+            case "file.drive_job":
+                if (LiveJson.Text(data, "file_id") is { } fileId && ChatFiles.IsValidId(fileId))
+                {
+                    DriveJob?.Invoke(fileId.ToLowerInvariant(), LiveJson.Text(data, "holder"));
+                }
+                return;
             case "chat.message.new":
             case "chat.message.edited":
             {
